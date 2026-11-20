@@ -39,6 +39,19 @@ pub fn human_size(bytes: u64) -> String {
     format!("{} {}", s.replace('.', ","), UNITS[u])
 }
 
+/// Espace d'un lecteur à la manière de l'Explorateur : « 120 Go libres sur 476 Go ».
+pub fn space_text(free: u64, total: u64) -> String {
+    format!("{} libres sur {}", human_size(free), human_size(total))
+}
+
+/// Part occupée d'un lecteur, entre 0 et 1 (0 si la taille totale est nulle).
+pub fn used_fraction(free: u64, total: u64) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    (total.saturating_sub(free) as f64 / total as f64).clamp(0.0, 1.0) as f32
+}
+
 /// « 1 élément », « 12 345 éléments ».
 pub fn item_count(n: usize) -> String {
     if n == 1 {
@@ -69,6 +82,18 @@ mod tests {
         assert_eq!(human_size(13_002_342), "12,4 Mo");
         assert_eq!(human_size(3 * 1024 * 1024 * 1024), "3,0 Go");
         assert_eq!(human_size(500 * 1024 * 1024), "500 Mo");
+    }
+
+    #[test]
+    fn drive_space() {
+        let go = 1024u64 * 1024 * 1024;
+        assert_eq!(space_text(120 * go, 476 * go), "120 Go libres sur 476 Go");
+        assert_eq!(space_text(0, 500 * 1024 * 1024), "0 octets libres sur 500 Mo");
+        assert!((used_fraction(25, 100) - 0.75).abs() < 1e-6);
+        assert_eq!(used_fraction(0, 0), 0.0);
+        // Libre > total (quotas, valeurs incohérentes) : jamais hors de [0, 1].
+        assert_eq!(used_fraction(200, 100), 0.0);
+        assert_eq!(used_fraction(0, 100), 1.0);
     }
 
     #[test]

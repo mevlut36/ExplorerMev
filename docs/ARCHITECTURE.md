@@ -70,7 +70,9 @@ fx-app ──► fx-ui ──► fx-core ◄── fx-index (client)
 | `fx-list` (un par chargement, STA) | ouverture de la surveillance puis listing, types, tri initial ; annulable même bloqué dans le noyau (`CancelSynchronousIo`) |
 | pool `rayon` | tri, filtre, application des événements de surveillance (COM initialisé à la demande) |
 | `fx-watch` (un par dossier affiché) | `ReadDirectoryChangesW`, regroupement, lecture des entrées modifiées |
-| `fx-shell` (hôte Shell, STA OLE + fenêtre cachée) | menu contextuel, presse-papiers (propriétaire), ouverture de fichiers |
+| `fx-shell` (hôte Shell, STA OLE + fenêtre cachée) | menu contextuel natif, presse-papiers (propriétaire), ouverture de fichiers |
+| `fx-ctxmenu` (second hôte Shell, détaché à la fermeture) | extensions du menu contextuel (commandes de paquets `IExplorerCommand` et menu classique) : code tiers isolé du reste |
+| `fx-size-queue` | tailles de dossiers calculées d'office, un dossier à la fois, annulables |
 | `fx-icon-0`, `fx-icon-1` (STA) | icônes et vignettes des éléments affichés |
 | `fx-home` (à l'affichage de l'accueil) | icônes et fichiers récents (raccourcis `.lnk` lus sans ouvrir les cibles), COM STA |
 | processus `explorermev --hotkey-agent` (si l'option « explorateur par défaut » est active) | crochet clavier bas niveau : Win+E ouvre ExplorerMev ; instance unique ; lancé par la clé `Run` de l'utilisateur |

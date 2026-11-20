@@ -21,6 +21,7 @@ pub use generated::*;
 mod app;
 mod appearance;
 mod bench;
+mod ctxmenu;
 mod home;
 mod icons;
 mod model;
@@ -34,7 +35,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 pub use app::BenchMode;
-pub use home::home_path;
+pub use home::{home_path, this_pc_path};
 
 /// Options de lancement de l'interface.
 #[derive(Debug, Clone)]
@@ -54,6 +55,8 @@ pub struct Options {
     pub startup_warning: Option<String>,
     /// Restaurer (et enregistrer) les onglets de la session précédente.
     pub restore_session: bool,
+    /// Calculer d'office les tailles des dossiers (disques locaux), en arrière-plan.
+    pub auto_folder_sizes: bool,
     /// Dossier des données de l'application (session, favoris) : `%APPDATA%\ExplorerMev`.
     pub data_dir: Option<PathBuf>,
     /// Cache de l'index de recherche : `%LOCALAPPDATA%\ExplorerMev\index`.

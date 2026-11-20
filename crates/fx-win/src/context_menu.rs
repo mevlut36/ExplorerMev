@@ -23,8 +23,8 @@ use crate::path::shell_path;
 use crate::pidl::ui_object_of;
 use crate::shell_host::{HostCtx, TIMER_DISMISS_MENU, set_active_menu};
 
-const ID_FIRST: u32 = 1;
-const ID_LAST: u32 = 0x7EFF;
+pub(crate) const ID_FIRST: u32 = 1;
+pub(crate) const ID_LAST: u32 = 0x7EFF;
 // Les identifiants au-delà de ID_LAST sont réservés à nos propres entrées (phase 4 : « Ouvrir
 // dans le terminal »). Windows 11 fournit déjà « Copier en tant que chemin d'accès ».
 /// `CMIC_MASK_UNICODE` (= `SEE_MASK_UNICODE`, shobjidl.h), absente du crate `windows` 0.62.
@@ -58,7 +58,7 @@ pub struct MenuOptions {
     pub auto_dismiss_ms: Option<u32>,
 }
 
-fn context_menu_for(owner: HWND, folder: &Path, items: &[PathBuf]) -> windows::core::Result<IContextMenu> {
+pub(crate) fn context_menu_for(owner: HWND, folder: &Path, items: &[PathBuf]) -> windows::core::Result<IContextMenu> {
     if items.is_empty() {
         // Menu de fond de dossier (Nouveau, Coller, Propriétés…).
         let wide = shell_path(folder);
@@ -88,7 +88,7 @@ fn menu_strings(menu: HMENU) -> Vec<String> {
     }
 }
 
-fn verb_of(menu: &IContextMenu, offset: u32) -> Option<String> {
+pub(crate) fn verb_of(menu: &IContextMenu, offset: u32) -> Option<String> {
     let mut buf = [0u16; 256];
     // SAFETY: avec GCS_VERBW, la sortie est une chaîne UTF-16 ; on passe un tampon u16 local
     // réinterprété en PSTR, de capacité annoncée en caractères.
@@ -106,7 +106,7 @@ fn verb_of(menu: &IContextMenu, offset: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
-fn query(menu: &IContextMenu, hmenu: HMENU, has_items: bool) -> windows::core::Result<()> {
+pub(crate) fn query(menu: &IContextMenu, hmenu: HMENU, has_items: bool) -> windows::core::Result<()> {
     // SAFETY: GetKeyState sans précondition.
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     let mut flags = CMF_NORMAL | CMF_EXPLORE;
@@ -187,7 +187,7 @@ pub fn show(
     result
 }
 
-fn invoke(
+pub(crate) fn invoke(
     menu: &IContextMenu,
     offset: u32,
     owner: HWND,

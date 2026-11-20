@@ -212,6 +212,48 @@ reproduire.
   42 s. La surveillance démarre maintenant sur le thread de listing et arrive avec l'événement
   `Complete`.
 
+### `\\wsl.localhost` : pas de notifications, d'où un rechargement sans fin
+
+- **Symptôme** : ouvrir `\\wsl.localhost\<distribution>` laissait l'interface sur « Chargement… »,
+  inutilisable : le dossier se rechargeait toutes les ~130 ms.
+- **Cause** : `ReadDirectoryChangesW` échoue d'emblée sur le partage WSL (`ERROR_INVALID_FUNCTION`,
+  0x1 : le système de fichiers ne gère pas les notifications). Le watcher le rapportait comme
+  `Gone`, converti en `Reload` ; le rechargement relançait une surveillance qui échouait de même.
+- **Correction** : `ERROR_INVALID_FUNCTION` et `ERROR_NOT_SUPPORTED` à l'émission de la lecture
+  font renoncer à la surveillance **en silence** (le dossier n'est pas « disparu »). Conséquence :
+  un dossier WSL ne se met pas à jour tout seul, F5 le rafraîchit.
+- **Reproduction** : `cargo run -p fx-win --example wsl_watch_probe -- "\\wsl.localhost\Ubuntu"`
+  (0 lot attendu) ; test `cargo test -p fx-win --test wsl_watch`.
+
+### Commandes de menu des paquets Windows 11 (« Ouvrir avec Code »)
+
+- **Constat** : les commandes déclarées par un paquet (`desktop4:FileExplorerContextMenus` dans
+  `AppxManifest.xml`, objet `IExplorerCommand`) n'apparaissent **pas** dans `IContextMenu` : le
+  nouveau menu de l'Explorateur les interroge lui-même. « Ouvrir avec Code » sur un dossier n'existe
+  que sous cette forme (le verbe classique de VS Code ne couvre que les fichiers).
+- **Où les trouver** : les paquets de l'utilisateur sont dans
+  `HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages`
+  (une sous-clé par nom complet, valeur `PackageRootFolder`). Ce dossier peut être **périmé** (VS Code
+  après une mise à jour : le dossier d'une ancienne version) : le manifeste se lit alors dans
+  `%ProgramFiles%\WindowsApps\<nom complet>\AppxManifest.xml` (lecture directe permise, listing du
+  dossier refusé). 333 paquets, 153 commandes, ~70 ms.
+- **Types d'éléments** : `*` (fichiers), `.ext`, `Directory`, `Directory\Background` (fond du dossier).
+- **Activation** : `CoCreateInstance(clsid, CLSCTX_ALL)` depuis un processus non empaqueté fonctionne
+  (catalogue `PackagedCom`). Ensuite `GetState` (masquer `ECS_HIDDEN`/`ECS_DISABLED`), `GetFlags`
+  (écarter `ECF_HASSUBCOMMANDS`), `GetTitle`, `GetIcon` (« chemin,indice » → `ExtractIconExW`), puis
+  `Invoke(IShellItemArray)` sur le même thread STA. La première activation est lente (processus de
+  substitution COM) : les objets sont gardés pour les menus suivants.
+- **Menu classique** : seules les entrées de premier niveau sont reprises (texte simple, active, sans
+  sous-menu, non dessinée par le propriétaire) ; l'icône est le `hbmpItem` du menu (32 bits à alpha
+  prémultiplié ; valeurs spéciales ≤ 11 et -1 écartées). Verbes écartés : ceux que l'application fournit
+  déjà (ouvrir, couper, copier…) et les commandes encombrantes (épingler, versions précédentes,
+  partager, imprimer). Doublons moderne/classique : mots caractéristiques communs (« Unlock with File
+  Locksmith » et « Déverrouiller avec File Locksmith »).
+- **Isolation** : tout ceci tourne sur un hôte Shell **dédié** (`fx-ctxmenu`) : une extension tierce
+  lente ou bloquée ne gèle ni le menu (affiché après 350 ms au plus, entrées ajoutées ensuite) ni
+  l'hôte principal, et l'arrêt de l'application ne l'attend pas (`ShellHost::detach`).
+- **Reproduction** : `cargo run -p fx-win --example shell_entries_probe -- <chemin> [fond] [exec <libellé>]`.
+
 ### Pièges d'outillage (environnement de développement)
 
 - L'outil shell utilisé pour piloter le développement (bash MSYS) réduit `\` en `\` dans les

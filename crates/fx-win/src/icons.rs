@@ -107,7 +107,7 @@ fn bgra_to_rgba(w: u32, h: u32, mut px: Vec<u8>, premultiplied: bool) -> IconIma
 }
 
 /// Convertit puis détruit un HICON.
-fn hicon_to_image(icon: HICON) -> Option<IconImage> {
+pub(crate) fn hicon_to_image(icon: HICON) -> Option<IconImage> {
     let mut info = ICONINFO::default();
     // SAFETY: HICON valide (possédé par l'appelant, détruit ici) ; les bitmaps renvoyés par
     // GetIconInfo nous appartiennent et sont supprimés après lecture.
@@ -134,6 +134,20 @@ fn hicon_to_image(icon: HICON) -> Option<IconImage> {
         }
         Some(bgra_to_rgba(w, h, px, false))
     }
+}
+
+/// Image d'un HBITMAP de menu (celle d'une entrée, qui reste la propriété du menu : rien n'est
+/// supprimé). Les bitmaps de menu sont en général en 32 bits à alpha prémultiplié ; sans alpha du
+/// tout (24 bits), l'image est opaque.
+pub(crate) fn menu_bitmap_image(hbm: HBITMAP) -> Option<IconImage> {
+    let (w, h, mut px) = bitmap_bgra_limit(hbm, 256)?;
+    if px.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+        for p in px.as_chunks_mut::<4>().0 {
+            p[3] = 255;
+        }
+        return Some(bgra_to_rgba(w, h, px, false));
+    }
+    Some(bgra_to_rgba(w, h, px, true))
 }
 
 /// Icône du type de `file_name` (seule l'extension compte) d'environ `size` pixels.

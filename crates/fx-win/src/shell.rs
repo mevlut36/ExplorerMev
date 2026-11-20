@@ -144,6 +144,36 @@ pub fn logical_drives() -> Vec<(PathBuf, DriveKind)> {
         .collect()
 }
 
+/// Le chemin est-il sur un disque **local** à lettre (fixe ou amovible) ? Faux pour un partage
+/// réseau, un lecteur réseau mappé, WSL (`\\wsl.localhost`), un lecteur optique ou un chemin
+/// relatif. Sans accès au support : seule la lettre est interrogée.
+pub fn is_local_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+        return false;
+    }
+    let letter = b[0].to_ascii_uppercase();
+    logical_drives().into_iter().any(|(root, kind)| {
+        root.to_string_lossy().as_bytes().first().is_some_and(|c| c.to_ascii_uppercase() == letter)
+            && matches!(kind, DriveKind::Fixed | DriveKind::Removable)
+    })
+}
+
+/// Espace d'un lecteur : `(libre, total)` en octets, `None` si le support est absent (lecteur
+/// optique vide, carte retirée) ou injoignable. L'espace libre est celui dont dispose
+/// l'utilisateur (quotas compris), comme dans l'Explorateur. Peut bloquer sur un lecteur réseau :
+/// à appeler hors du thread d'interface, avec délai.
+pub fn disk_space(root: &Path) -> Option<(u64, u64)> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide = wide_nul(root.as_os_str());
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: chaîne terminée par un nul ; les deux pointeurs visent des `u64` locaux valides
+    // pendant l'appel (le troisième paramètre, facultatif, est omis).
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), Some(&mut total), None) }.ok()?;
+    Some((free, total))
+}
+
 /// Nom affiché par l'Explorateur (« Disque local (C:) », « Documents »…). Peut accéder au
 /// réseau pour un lecteur réseau : à appeler hors du thread d'interface, avec délai.
 pub fn display_name(path: &Path) -> Option<String> {
@@ -186,6 +216,14 @@ pub fn client_to_screen(hwnd: isize, x: i32, y: i32) -> (i32, i32) {
     let mut p = windows::Win32::Foundation::POINT { x, y };
     // SAFETY: point local ; un HWND invalide fait simplement échouer l'appel.
     let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(HWND(hwnd as *mut c_void), &mut p) };
+    (p.x, p.y)
+}
+
+/// Convertit un point écran en coordonnées client (pixels physiques) de la fenêtre `hwnd`.
+pub fn screen_to_client(hwnd: isize, x: i32, y: i32) -> (i32, i32) {
+    let mut p = windows::Win32::Foundation::POINT { x, y };
+    // SAFETY: point local ; un HWND invalide fait simplement échouer l'appel.
+    let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(HWND(hwnd as *mut c_void), &mut p) };
     (p.x, p.y)
 }
 

@@ -37,6 +37,9 @@ export struct HomeItem {
     has-icon: bool,
     icon: image,
     date: string,
+    // Lecteurs : part occupée (0 à 1, -1 si inconnue) et texte « 120 Go libres sur 476 Go ».
+    usage: float,
+    space: string,
 }
 
 // Ligne de la page d'accueil : kind 0 titre, 1 rangée de cartes, 2 fichier récent, 3 remarque.
@@ -44,6 +47,19 @@ export struct HomeLine {
     kind: int,
     title: string,
     items: [HomeItem],
+}
+
+// Entrée du menu contextuel (separator : filet).
+export struct MenuItem {
+    id: int,
+    label: string,
+    glyph: string,
+    hint: string,
+    enabled: bool,
+    separator: bool,
+    // Image d'une extension du Shell (à la place du pictogramme).
+    has-icon: bool,
+    icon: image,
 }
 
 export struct NavItem {
@@ -633,6 +649,122 @@ component HomeView inherits Rectangle {
     }
 }
 
+// Carte d'un lecteur de « Ce PC » : icône, nom, barre d'occupation, espace libre sur total.
+component DriveCard inherits Rectangle {
+    in property <HomeItem> item;
+    callback open();
+    width: 224px;
+    height: 84px;
+    border-radius: 6px;
+    background: drive-ta.has-hover ? Theme.hover : Theme.field;
+    border-width: 1px;
+    border-color: Theme.divider;
+    accessible-role: button;
+    accessible-label: item.name + " " + item.space;
+    drive-ta := TouchArea { clicked => { root.open(); } }
+    if root.item.has-icon: Image {
+        x: 14px;
+        y: 12px;
+        width: 32px;
+        height: 32px;
+        source: root.item.icon;
+        image-fit: contain;
+    }
+    if !root.item.has-icon: Text {
+        x: 14px;
+        y: 12px;
+        width: 32px;
+        height: 32px;
+        text: "\u{EDA2}";
+        font-family: Theme.icons;
+        font-size: 26px;
+        color: Theme.text-secondary;
+        vertical-alignment: center;
+    }
+    Text {
+        x: 58px;
+        y: 12px;
+        width: parent.width - 58px - 10px;
+        text: root.item.name;
+        font-size: 12px;
+        font-weight: 600;
+        overflow: elide;
+    }
+    // Barre d'occupation (rouge au-delà de 90 %, comme l'Explorateur).
+    if root.item.usage >= 0: Rectangle {
+        x: 58px;
+        y: 34px;
+        width: parent.width - 58px - 12px;
+        height: 8px;
+        border-radius: 4px;
+        background: Theme.divider;
+        Rectangle {
+            x: 0px;
+            width: max(parent.height, parent.width * min(1.0, root.item.usage));
+            border-radius: 4px;
+            background: root.item.usage > 0.9 ? #c42b1c : Theme.accent;
+        }
+    }
+    Text {
+        x: 58px;
+        y: 50px;
+        width: parent.width - 58px - 10px;
+        text: root.item.space != "" ? root.item.space : "Espace indisponible";
+        font-size: 11px;
+        color: Theme.text-secondary;
+        overflow: elide;
+    }
+}
+
+// Page « Ce PC » : les lecteurs avec leur espace libre et leur taille totale.
+component ThisPcView inherits Rectangle {
+    in property <[HomeLine]> lines;
+    // Cartes par rangée, selon la largeur (Rust découpe les lignes en conséquence).
+    out property <int> columns: max(1, floor((self.width - 32px) / 236px));
+    callback open(path: string);
+    callback columns-changed(int);
+    changed columns => { root.columns-changed(self.columns); }
+    init => { root.columns-changed(self.columns); }
+    ScrollView {
+        VerticalLayout {
+            padding: 16px;
+            padding-top: 12px;
+            spacing: 6px;
+            alignment: start;
+            for line in root.lines: Rectangle {
+                height: line.kind == 0 ? 34px : line.kind == 1 ? 92px : 30px;
+                if line.kind == 0: Text {
+                    x: 2px;
+                    y: 6px;
+                    width: parent.width - 4px;
+                    horizontal-alignment: left;
+                    text: line.title;
+                    font-size: 14px;
+                    font-weight: 600;
+                }
+                if line.kind == 3: Text {
+                    x: 2px;
+                    width: parent.width - 4px;
+                    horizontal-alignment: left;
+                    text: line.title;
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if line.kind == 1: HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    for it in line.items: DriveCard {
+                        item: it;
+                        open => { root.open(it.path); }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Tuile de la vue icônes : vignette ou icône, nom sur deux lignes.
 component Tile inherits Rectangle {
     in property <Row> data;
@@ -791,13 +923,15 @@ component NavPane inherits Rectangle {
             spacing: 2px;
             alignment: start;
             for item in root.items: Rectangle {
+                // Un titre de section avec un emplacement (« Ce PC ») se clique comme une entrée.
+                property <bool> clickable: !item.header || item.path != "";
                 height: item.header ? 28px : 32px;
                 border-radius: 4px;
-                background: item.header ? transparent : item.current ? Theme.selected : nta.has-hover ? Theme.hover : transparent;
+                background: !clickable ? transparent : item.current ? Theme.selected : nta.has-hover ? Theme.hover : transparent;
                 accessible-role: button;
                 accessible-label: item.label;
                 nta := TouchArea {
-                    enabled: !item.header;
+                    enabled: clickable;
                     clicked => { root.activated(item.path); }
                 }
                 if item.current: Rectangle {
@@ -869,6 +1003,9 @@ component FolderPane inherits Rectangle {
     // Page d'accueil à la place de la liste.
     in property <bool> home;
     in property <[HomeLine]> home-lines;
+    // Page « Ce PC » (lecteurs) à la place de la liste.
+    in property <bool> this-pc;
+    in property <[HomeLine]> pc-lines;
     callback home-open(path: string, is-dir: bool);
     callback home-pin(path: string, pinned: bool);
     callback home-columns-changed(int);
@@ -1008,7 +1145,7 @@ component FolderPane inherits Rectangle {
 
     VerticalLayout {
         padding-top: 4px;
-        if !root.grid && !root.home: Rectangle {
+        if !root.grid && !root.home && !root.this-pc: Rectangle {
             height: 32px;
             HorizontalLayout {
                 // x fixé : la largeur du volet ne découle plus de la somme des colonnes (la
@@ -1183,6 +1320,11 @@ component FolderPane inherits Rectangle {
                     pin(path, pinned) => { root.home-pin(path, pinned); }
                     columns-changed(c) => { root.home-columns-changed(c); }
                 }
+                if root.this-pc: ThisPcView {
+                    lines: root.pc-lines;
+                    open(path) => { root.home-open(path, true); }
+                    columns-changed(c) => { root.home-columns-changed(c); }
+                }
                 if root.marquee-active: Rectangle {
                     x: min(root.mq-x0, root.mq-x1);
                     y: min(root.mq-y0, root.mq-y1) + root.content-y;
@@ -1203,7 +1345,7 @@ component FolderPane inherits Rectangle {
                         color: Theme.text-secondary;
                     }
                 }
-                if root.error-text == "" && !root.loading && !root.home && root.rows.length == 0: Text {
+                if root.error-text == "" && !root.loading && !root.home && !root.this-pc && root.rows.length == 0: Text {
                     y: 24px;
                     text: root.filtering ? "Aucun élément ne correspond au filtre." : "Ce dossier est vide.";
                     font-size: 12px;
@@ -1345,7 +1487,10 @@ export component MainWindow inherits Window {
     in property <int> view-mode-1;
     in property <bool> home-0;
     in property <bool> home-1;
+    in property <bool> this-pc-0;
+    in property <bool> this-pc-1;
     in property <[HomeLine]> home-lines;
+    in property <[HomeLine]> pc-lines;
     callback home-open(path: string, is-dir: bool);
     callback home-pin(path: string, pinned: bool);
     callback home-columns-changed(int);
@@ -1394,6 +1539,24 @@ export component MainWindow inherits Window {
 
     public function show-appearance() {
         appearance-popup.show();
+    }
+
+    // --- Menu contextuel (clic droit) ---
+    // Entrées construites par Rust (les boutons d'icône d'abord) ; position en pixels logiques de
+    // la fenêtre, déjà ramenée dans celle-ci. ctx-hot : entrée mise en évidence (souris ou clavier).
+    // ctx-quick : rangée d'icônes du haut ; ctx-items : le reste. ctx-hot compte les deux à la
+    // suite (icônes d'abord).
+    in property <[MenuItem]> ctx-quick;
+    in property <[MenuItem]> ctx-items;
+    in property <length> ctx-x;
+    in property <length> ctx-y;
+    in-out property <int> ctx-hot: -1;
+    callback ctx-activated(id: int);
+    // Flèches haut (-1) et bas (1) : Rust choisit l'entrée active suivante (hors filets et grisées).
+    callback ctx-navigate(delta: int);
+
+    public function show-context-menu() {
+        ctx-popup.show();
     }
 
     // --- Barre d'outils ---
@@ -1566,6 +1729,159 @@ export component MainWindow inherits Window {
                     clicked => {
                         root.tinted = !root.tinted;
                         root.appearance-changed(root.mode-index, root.accent-index, root.tinted);
+                    }
+                }
+            }
+        }
+    }
+
+    // Menu contextuel : mêmes couleurs, rayon et ombre que le menu Apparence.
+    ctx-popup := PopupWindow {
+        x: root.ctx-x;
+        y: root.ctx-y;
+        width: 288px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Theme.popup;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.divider;
+            drop-shadow-blur: 16px;
+            drop-shadow-color: #00000060;
+            ctx-keys := FocusScope {
+                // Le contenu du popup est créé à chaque affichage : le clavier est pris tout de suite.
+                init => { self.focus(); }
+                key-pressed(e) => {
+                    if e.text == Key.Escape {
+                        ctx-popup.close();
+                        return accept;
+                    }
+                    if e.text == Key.DownArrow {
+                        root.ctx-navigate(1);
+                        return accept;
+                    }
+                    if e.text == Key.UpArrow {
+                        root.ctx-navigate(-1);
+                        return accept;
+                    }
+                    if (e.text == Key.Return || e.text == " ") && root.ctx-hot >= 0 {
+                        // L'action d'abord : fermer le popup détruit son contenu.
+                        if root.ctx-hot < root.ctx-quick.length {
+                            root.ctx-activated(root.ctx-quick[root.ctx-hot].id);
+                        } else {
+                            root.ctx-activated(root.ctx-items[root.ctx-hot - root.ctx-quick.length].id);
+                        }
+                        ctx-popup.close();
+                        return accept;
+                    }
+                    reject
+                }
+                VerticalLayout {
+                    padding: 6px;
+                    spacing: 0px;
+                    alignment: start;
+                    // Rangée d'icônes : couper, copier, renommer, supprimer.
+                    if root.ctx-quick.length > 0: VerticalLayout {
+                        HorizontalLayout {
+                            height: 40px;
+                            spacing: 2px;
+                            for it[i] in root.ctx-quick: Rectangle {
+                                border-radius: 4px;
+                                background: !it.enabled ? transparent : (qta.pressed ? Theme.pressed : (qta.has-hover || root.ctx-hot == i) ? Theme.hover : transparent);
+                                accessible-role: button;
+                                accessible-label: it.label;
+                                qta := TouchArea {
+                                    enabled: it.enabled;
+                                    moved => { root.ctx-hot = i; }
+                                    clicked => {
+                                        root.ctx-activated(it.id);
+                                        ctx-popup.close();
+                                    }
+                                }
+                                Text {
+                                    text: it.glyph;
+                                    font-family: Theme.icons;
+                                    font-size: 18px;
+                                    color: it.enabled ? Palette.foreground : Theme.text-disabled;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        Rectangle {
+                            height: 9px;
+                            Rectangle {
+                                x: 6px;
+                                y: 4px;
+                                width: parent.width - 12px;
+                                height: 1px;
+                                background: Theme.divider;
+                            }
+                        }
+                    }
+                    for it[k] in root.ctx-items: Rectangle {
+                        height: it.separator ? 9px : 32px;
+                        if it.separator: Rectangle {
+                            x: 6px;
+                            y: 4px;
+                            width: parent.width - 12px;
+                            height: 1px;
+                            background: Theme.divider;
+                        }
+                        if !it.separator: Rectangle {
+                            border-radius: 4px;
+                            background: !it.enabled ? transparent : (rta.pressed ? Theme.pressed : (rta.has-hover || root.ctx-hot == root.ctx-quick.length + k) ? Theme.hover : transparent);
+                            accessible-role: button;
+                            accessible-label: it.label;
+                            rta := TouchArea {
+                                enabled: it.enabled;
+                                moved => { root.ctx-hot = root.ctx-quick.length + k; }
+                                clicked => {
+                                    root.ctx-activated(it.id);
+                                    ctx-popup.close();
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 10px;
+                                Rectangle {
+                                    width: 20px;
+                                    if it.has-icon: Image {
+                                        width: 18px;
+                                        height: 18px;
+                                        source: it.icon;
+                                        image-fit: contain;
+                                    }
+                                    if !it.has-icon: Text {
+                                        text: it.glyph;
+                                        font-family: Theme.icons;
+                                        font-size: 15px;
+                                        color: it.enabled ? Palette.foreground : Theme.text-disabled;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                // Le libellé prend la place restante (et s'abrège au besoin) ; le
+                                // raccourci garde sa largeur naturelle.
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: it.label;
+                                    font-size: 12px;
+                                    color: it.enabled ? Palette.foreground : Theme.text-disabled;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    horizontal-stretch: 0;
+                                    text: it.hint;
+                                    font-size: 11px;
+                                    color: it.enabled ? Theme.text-secondary : Theme.text-disabled;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1870,6 +2186,8 @@ export component MainWindow inherits Window {
                     view-mode: root.view-mode-0;
                     home: root.home-0;
                     home-lines: root.home-lines;
+                    this-pc: root.this-pc-0;
+                    pc-lines: root.pc-lines;
                     home-open(path, is-dir) => { root.home-open(path, is-dir); }
                     home-pin(path, pinned) => { root.home-pin(path, pinned); }
                     home-columns-changed(c) => { root.home-columns-changed(c); }
@@ -1908,6 +2226,8 @@ export component MainWindow inherits Window {
                     view-mode: root.view-mode-1;
                     home: root.home-1;
                     home-lines: root.home-lines;
+                    this-pc: root.this-pc-1;
+                    pc-lines: root.pc-lines;
                     home-open(path, is-dir) => { root.home-open(path, is-dir); }
                     home-pin(path, pinned) => { root.home-pin(path, pinned); }
                     home-columns-changed(c) => { root.home-columns-changed(c); }

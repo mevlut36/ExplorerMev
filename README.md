@@ -4,13 +4,27 @@ Explorateur de fichiers pour Windows 11, écrit en Rust, conçu pour être nette
 plus léger que l'Explorateur Windows.
 
 > **État : phase 6 terminée (distribution), puis évolutions d'interface.** Navigation, icônes, sélection multiple,
-> renommage, corbeille, presse-papiers, menu contextuel natif, glisser-déposer,
+> renommage, corbeille, presse-papiers, menu contextuel (aux couleurs de l'application, menu natif en option), glisser-déposer,
 > rafraîchissement automatique, partages réseau annulables, état OneDrive ; onglets avec
 > restauration de session, double volet, vue icônes avec vignettes, volet d'aperçu (texte,
 > images, PDF/Office par les prévisualiseurs de Windows), palette de commandes, taille des
 > dossiers, favoris, terminal, copie du chemin, propriétés, option « explorateur par défaut » (Win+E et dossiers) ;
 > recherche par nom sur tous les volumes NTFS (Ctrl+Maj+F), sans droits ou, sur demande, par
 > la MFT. Paquet MSIX signé (certificat auto-signé), archive portable, manifestes winget.
+
+## Aperçu
+
+![Page d'accueil : accès rapide, éléments épinglés et fichiers récents](docs/images/Main.png)
+
+*Page d'accueil : accès rapide, éléments épinglés et fichiers récents.*
+
+![Menu Apparence : mode clair, sombre ou système, couleurs d'accent et fond teinté](docs/images/Images.png)
+
+*Menu Apparence : mode, huit couleurs d'accent et fond teinté.*
+
+![Vue icônes avec vignettes et volet d'aperçu](docs/images/Preview.png)
+
+*Vue icônes avec vignettes et volet d'aperçu (Alt+P).*
 
 ## Installation
 
@@ -71,7 +85,7 @@ target\release\explorermev.exe --help
 | Ctrl+Maj+N | Nouveau dossier |
 | Ctrl+A, Ctrl+clic, Maj+clic, rectangle | Sélection |
 | Lettres | Sauter à l'élément qui commence par le texte tapé |
-| Maj+F10, touche Menu, clic droit | Menu contextuel de Windows |
+| Maj+F10, touche Menu, clic droit | Menu contextuel aux couleurs de l'application (flèches, Entrée, Échap) ; « Afficher plus d'options » ouvre le menu de Windows et ses extensions |
 | Ctrl+L, Alt+D, F4 | Barre d'adresse (Tab complète, flèches parcourent les suggestions) |
 | Ctrl+F, Ctrl+E | Filtre du dossier courant (Échap pour l'effacer) |
 | Ctrl+H | Afficher ou masquer les éléments cachés |
@@ -89,7 +103,7 @@ target\release\explorermev.exe --help
 | Boutons latéraux de la souris (4 et 5) | Dossier précédent / suivant |
 | Barre d'outils | Nouveau dossier ou fichier, couper, copier, coller, renommer, supprimer, propriétés |
 | Bouton Apparence | Mode clair, sombre ou système ; huit couleurs d'accent ; fond teinté |
-| Ctrl+Maj+S | Calculer la taille des dossiers sélectionnés (en arrière-plan) |
+| Ctrl+Maj+S | Recalculer la taille des dossiers sélectionnés (en arrière-plan) ; les tailles s'affichent d'elles-mêmes, voir ci-dessous |
 | Ctrl+D | Ajouter aux favoris (volet de navigation) |
 | Ctrl+Maj+C | Copier le chemin d'accès |
 | Ctrl+Maj+` | Ouvrir le dossier dans le terminal |
@@ -100,14 +114,35 @@ target\release\explorermev.exe --help
 `%APPDATA%\ExplorerMev\config.toml`, créé avec ses commentaires au premier lancement : moteur de
 rendu, Mica, dossier de départ, éléments masqués, délai réseau (10 s par défaut), niveau du
 journal, affichage des nouveaux volets (`view = "details"` ou `"icons"`), indexation par la
-MFT (`index_mft`, désactivée par défaut). Une valeur invalide est ignorée avec un avertissement ; un fichier illisible n'est
+MFT (`index_mft`, désactivée par défaut), tailles des dossiers (`folder_sizes = "auto"` par défaut,
+ou `"manual"`). Une valeur invalide est ignorée avec un avertissement ; un fichier illisible n'est
 jamais écrasé. Les options de la ligne de commande sont prioritaires (`explorermev --help`).
+
+**Taille des dossiers** : la colonne Taille se remplit d'elle-même. Après chaque chargement, les
+dossiers affichés sont mesurés en arrière-plan, **un seul à la fois**, dans l'ordre d'affichage (les
+gros dossiers montrent une valeur provisoire « … 1,2 Go » qui grossit) ; le calcul est annulé dès
+qu'on change de dossier. Seuls les **disques locaux** sont concernés : jamais un partage réseau, WSL,
+un lecteur optique ni un dossier OneDrive (fichiers en ligne seulement), et les jonctions et liens ne
+sont pas suivis. `folder_sizes = "manual"` dans `config.toml` le désactive : les tailles ne sont alors
+calculées qu'à la demande (Ctrl+Maj+S ou « Calculer la taille » du menu contextuel).
+
+**Menu contextuel** : en plus des commandes de l'application, il reprend les commandes de premier
+niveau des extensions installées : celles des paquets de Windows 11 (« Ouvrir avec Code », « Ouvrir
+dans le Terminal », PowerRename…, lues dans le manifeste de chaque paquet) et celles du menu classique
+(Git Bash, Visual Studio, TreeSize…), avec leurs icônes, au plus huit. Elles sont interrogées sur un
+thread à part : une extension lente ou bloquée ne gèle jamais le menu, qui s'affiche sans elles
+après 350 ms au plus. Les sous-menus et les autres commandes restent dans « Afficher plus d'options ».
 
 **Page d'accueil** : sans dossier en argument, ExplorerMev s'ouvre sur l'accueil (aussi : volet de
 gauche, Alt+Origine, palette) : cartes d'**accès rapide** (dossiers connus, lecteurs, distributions
 Linux), éléments **épinglés** et **fichiers récents** de Windows (leur contenu n'est jamais lu : rien
 n'est téléchargé depuis OneDrive). L'étoile d'un élément l'épingle : il rejoint les favoris et
 apparaît aussi dans le volet de gauche (dossiers ou fichiers ; `Ctrl+D` épingle l'élément sélectionné).
+**Ce PC** : le titre « Ce PC » du volet de gauche (ou la saisie `Ce PC` dans la barre d'adresse, ou
+« Dossier parent » depuis la racine d'un lecteur) affiche tous les lecteurs avec leur icône, une barre
+d'occupation (rouge au-delà de 90 %) et l'espace libre sur l'espace total. Un lecteur réseau
+injoignable s'affiche sans chiffres au bout de 2,5 s ; F5 recalcule.
+
 Pour reprendre les onglets de la dernière session à la place, régler `startup = "session"` dans
 `config.toml` (`%APPDATA%\ExplorerMev\session.txt`). Les favoris sont dans
 `%APPDATA%\ExplorerMev\favoris.txt`.

@@ -26,7 +26,7 @@ use crate::model::FolderModel;
 use crate::nav::NavEntry;
 use crate::ops::Job;
 use crate::pane::{Pane, post_pane, same_path, with_pane};
-use crate::{MainWindow, NavItem, Options, PaletteItem, SearchItem, TabItem, UiError};
+use crate::{MainWindow, MenuItem, NavItem, Options, PaletteItem, SearchItem, TabItem, UiError};
 
 /// Modes de mesure (`--bench-startup`, `--bench-open`…).
 #[derive(Debug, Clone)]
@@ -96,6 +96,43 @@ pub(crate) struct Tab {
     pub dual: Cell<bool>,
     /// Volet actif (0 ou 1).
     pub focus: Cell<usize>,
+}
+
+/// Contexte du menu contextuel affiché.
+struct CtxState {
+    pane: u64,
+    background: bool,
+    /// Position écran du clic (pixels physiques).
+    screen: (i32, i32),
+    /// Position du clic dans la fenêtre (pixels logiques).
+    cursor: (f32, f32),
+    /// Numéro du menu : écarte les réponses tardives d'un menu précédent.
+    seq: u64,
+    /// Le menu est affiché (les entrées d'extensions arrivées ensuite s'y ajoutent).
+    shown: bool,
+    /// Contexte du menu, entrées d'extensions comprises dès qu'elles sont connues.
+    base: crate::ctxmenu::Context,
+}
+
+/// Hôte Shell dédié aux extensions de menu (code tiers, parfois lent) : arrêté sans attendre.
+struct MenuHost(Option<ShellHost>);
+
+impl Drop for MenuHost {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.detach();
+        }
+    }
+}
+
+/// Élément visé par « favoris » : l'élément sélectionné s'il est seul, sinon le dossier affiché.
+fn favorite_target(pane: &Pane) -> Option<PathBuf> {
+    let folder = pane.model.folder();
+    let sel = pane.model.selected();
+    match (&folder, sel.as_slice()) {
+        (Some(f), [e]) if f.entry(*e).is_some() => Some(f.child_path(*e)),
+        _ => pane.current_path(),
+    }
 }
 
 /// Onglet fermé, pour Ctrl+Maj+T.
@@ -218,6 +255,15 @@ pub(crate) struct App {
     home_data: RefCell<crate::home::HomeData>,
     home_columns: Cell<usize>,
     home_seq: Cell<u64>,
+    /// Menu contextuel affiché : volet visé et position écran (pour « Afficher plus d'options »).
+    ctx_menu: RefCell<Option<CtxState>>,
+    ctx_seq: Cell<u64>,
+    menu_host: MenuHost,
+    /// Tailles des dossiers calculées d'office après chaque chargement (disques locaux).
+    auto_sizes: bool,
+    /// Lecteurs de la page « Ce PC » (dernier calcul).
+    pc_drives: RefCell<Vec<crate::home::Entry>>,
+    pc_seq: Cell<u64>,
     system_dark: Cell<bool>,
     /// Moteur de recherche, démarré à la première ouverture de la recherche.
     search: RefCell<Option<fx_core::search_engine::Engine>>,
@@ -260,6 +306,30 @@ pub(crate) fn run(options: Options) -> Result<(), UiError> {
             None
         }
     };
+    // Hôte dédié aux extensions du menu contextuel, réchauffé tout de suite (lecture des
+    // manifestes de paquets, chargement des extensions) pour que le premier clic droit soit
+    // rapide. Pas en mode mesure ni auto-test : rien ne doit perturber les chiffres.
+    let menu_host = MenuHost(match ShellHost::start("fx-ctxmenu") {
+        Ok(h) => {
+            if options.bench.is_none() {
+                let warm = if crate::home::is_virtual(&options.start) {
+                    fx_win::shell::known_folder(fx_win::shell::KnownFolder::Profile)
+                } else {
+                    Some(options.start.clone())
+                };
+                if let Some(folder) = warm {
+                    h.post(move |ctx| {
+                        let _ = fx_win::shell_entries::prepare(ctx, &folder, &[]);
+                    });
+                }
+            }
+            Some(h)
+        }
+        Err(e) => {
+            tracing::warn!("hôte des extensions de menu indisponible : {e}");
+            None
+        }
+    });
     let bench = options.bench.clone().map(|mode| BenchState {
         mode,
         start_path: options.start.clone(),
@@ -308,6 +378,12 @@ pub(crate) fn run(options: Options) -> Result<(), UiError> {
         home_data: RefCell::default(),
         home_columns: Cell::new(3),
         home_seq: Cell::new(0),
+        ctx_menu: RefCell::default(),
+        ctx_seq: Cell::new(0),
+        menu_host,
+        auto_sizes: options.auto_folder_sizes,
+        pc_drives: RefCell::default(),
+        pc_seq: Cell::new(0),
         system_dark: Cell::new(fx_win::dwm::system_prefers_dark()),
         search: RefCell::new(None),
         search_gen: Cell::new(0),
@@ -419,6 +495,7 @@ fn wire_callbacks(ui: &MainWindow) {
             let c = usize::try_from(c).unwrap_or(1).max(1);
             if a.home_columns.replace(c) != c {
                 a.rebuild_home_lines();
+                a.rebuild_pc_lines();
             }
         })
     });
@@ -487,6 +564,8 @@ fn wire_callbacks(ui: &MainWindow) {
     ui.on_palette_edited(|q| with_app(|a| a.palette_filter(&q)));
     ui.on_palette_run(|i| with_app(|a| a.palette_run(i)));
     ui.on_command(|id| with_app(|a| a.toolbar_command(id)));
+    ui.on_ctx_activated(|id| with_app(|a| a.context_action(id)));
+    ui.on_ctx_navigate(|delta| with_app(|a| a.ctx_navigate(delta)));
     ui.on_appearance_changed(|mode, accent, tint| {
         with_app(|a| {
             a.appearance.set(crate::appearance::Appearance {
@@ -524,6 +603,45 @@ impl fx_win::dragdrop::DropHandler for UiDrop {
             }
         });
     }
+}
+
+/// Image d'une extension du Shell pour Slint.
+fn menu_icon(i: &fx_win::icons::IconImage) -> slint::Image {
+    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&i.rgba, i.width, i.height);
+    slint::Image::from_rgba8(buf)
+}
+
+/// Lignes de l'accueil ou de « Ce PC » converties pour Slint ; `favorites` : éléments à étoile
+/// pleine.
+fn slint_lines(lines: Vec<crate::home::Line>, favorites: &[PathBuf]) -> ModelRc<crate::HomeLine> {
+    use crate::{HomeItem, HomeLine};
+    let item = |e: &crate::home::Entry| {
+        let icon = e.icon.as_ref().map(|i| {
+            let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&i.rgba, i.width, i.height);
+            slint::Image::from_rgba8(buf)
+        });
+        HomeItem {
+            name: e.name.clone().into(),
+            sub: e.sub.clone().into(),
+            path: e.path.display().to_string().into(),
+            is_dir: e.is_dir,
+            pinned: favorites.iter().any(|f| same_path(f, &e.path)),
+            has_icon: icon.is_some(),
+            icon: icon.unwrap_or_default(),
+            date: e.date.clone().into(),
+            usage: e.usage.unwrap_or(-1.0),
+            space: e.space.clone().into(),
+        }
+    };
+    let lines: Vec<HomeLine> = lines
+        .into_iter()
+        .map(|l| HomeLine {
+            kind: l.kind,
+            title: l.title.into(),
+            items: ModelRc::new(VecModel::from(l.items.iter().map(&item).collect::<Vec<_>>())),
+        })
+        .collect();
+    ModelRc::new(VecModel::from(lines))
 }
 
 fn load_favorites(dir: Option<&Path>) -> Vec<PathBuf> {
@@ -931,6 +1049,8 @@ impl App {
         // L'accueil s'est affiché avant que le volet de gauche soit prêt : on le complète.
         if self.active_pane().is_home() {
             self.refresh_home();
+        } else if self.active_pane().is_this_pc() {
+            self.refresh_this_pc();
         }
     }
 
@@ -965,7 +1085,8 @@ impl App {
             glyph: e.glyph.into(),
             path: e.path.display().to_string().into(),
             header: e.header,
-            current: !e.header && same_path(&e.path, current),
+            // Un titre de section n'est « courant » que s'il a lui-même un emplacement (« Ce PC »).
+            current: (!e.header || !e.path.as_os_str().is_empty()) && same_path(&e.path, current),
         }));
         self.ui.set_nav_items(ModelRc::new(VecModel::from(items)));
     }
@@ -1605,7 +1726,7 @@ impl App {
             .nav_entries
             .borrow()
             .iter()
-            .filter(|e| !e.header && !crate::home::is_home(&e.path))
+            .filter(|e| !e.header && !crate::home::is_virtual(&e.path))
             .map(|e| (e.label.clone(), e.path.clone()))
             .collect();
         let favorites = self.favorites.borrow().clone();
@@ -1627,49 +1748,52 @@ impl App {
     /// Modèle Slint de la page d'accueil : lignes de cartes selon la largeur, étoiles selon les
     /// favoris.
     pub(crate) fn rebuild_home_lines(&self) {
-        use crate::{HomeItem, HomeLine};
         let favorites = self.favorites.borrow().clone();
         let mut data = self.home_data.borrow().clone();
         data.pinned = crate::home::pinned_entries(&data, &favorites);
-        let item = |e: &crate::home::Entry| {
-            let icon = e.icon.as_ref().map(|i| {
-                let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                    &i.rgba, i.width, i.height,
-                );
-                slint::Image::from_rgba8(buf)
+        let lines = crate::home::lines(&data, self.home_columns.get());
+        self.ui.set_home_lines(slint_lines(lines, &favorites));
+    }
+
+    // ------------------------------------------------------------------ page « Ce PC »
+
+    /// « Ce PC » vient d'être affiché : lecteurs connus tout de suite, espace à jour ensuite.
+    pub(crate) fn on_this_pc_shown(self: &Rc<Self>) {
+        self.rebuild_pc_lines();
+        self.refresh_this_pc();
+    }
+
+    /// Recalcule les lecteurs (icônes, espace libre et total) hors du thread d'interface.
+    pub(crate) fn refresh_this_pc(self: &Rc<Self>) {
+        let seq = self.pc_seq.get() + 1;
+        self.pc_seq.set(seq);
+        let labels = self.drive_labels.borrow().clone();
+        let px = self.icon_px.get() * 2;
+        let spawned = std::thread::Builder::new().name("fx-this-pc".into()).spawn(move || {
+            let _com = fx_win::com::ComApartment::sta().ok();
+            let drives = crate::home::collect_drives(&labels, px);
+            post(move |a| {
+                if a.pc_seq.get() == seq {
+                    *a.pc_drives.borrow_mut() = drives;
+                    a.rebuild_pc_lines();
+                }
             });
-            HomeItem {
-                name: e.name.clone().into(),
-                sub: e.sub.clone().into(),
-                path: e.path.display().to_string().into(),
-                is_dir: e.is_dir,
-                pinned: favorites.iter().any(|f| same_path(f, &e.path)),
-                has_icon: icon.is_some(),
-                icon: icon.unwrap_or_default(),
-                date: e.date.clone().into(),
-            }
-        };
-        let lines: Vec<HomeLine> = crate::home::lines(&data, self.home_columns.get())
-            .into_iter()
-            .map(|l| HomeLine {
-                kind: l.kind,
-                title: l.title.into(),
-                items: ModelRc::new(VecModel::from(l.items.iter().map(&item).collect::<Vec<_>>())),
-            })
-            .collect();
-        self.ui.set_home_lines(ModelRc::new(VecModel::from(lines)));
+        });
+        if let Err(e) = spawned {
+            tracing::error!("page « Ce PC » non chargée : {e}");
+        }
+    }
+
+    /// Modèle Slint de la page « Ce PC » : rangées de lecteurs selon la largeur.
+    pub(crate) fn rebuild_pc_lines(&self) {
+        let lines = crate::home::drive_lines(&self.pc_drives.borrow(), self.home_columns.get());
+        self.ui.set_pc_lines(slint_lines(lines, &[]));
     }
 
     fn add_favorite(self: &Rc<Self>) {
         let pane = self.active_pane();
-        let folder = pane.model.folder();
-        let sel = pane.model.selected();
         // Un seul élément sélectionné (dossier ou fichier), sinon le dossier affiché.
-        let target = match (&folder, sel.as_slice()) {
-            (Some(f), [e]) if f.entry(*e).is_some() => Some(f.child_path(*e)),
-            _ => pane.current_path(),
-        };
-        let Some(target) = target else { return };
+        let Some(target) = favorite_target(&pane) else { return };
         if self.favorites.borrow().iter().any(|f| same_path(f, &target)) {
             pane.flash_status("Déjà dans les favoris.".into());
             return;
@@ -1678,6 +1802,21 @@ impl App {
         self.save_favorites();
         pane.sync_global();
         pane.flash_status("Ajouté aux favoris".into());
+    }
+
+    /// Retire des favoris l'élément visé (sélection unique ou dossier affiché).
+    fn remove_favorite_target(self: &Rc<Self>) {
+        let pane = self.active_pane();
+        let Some(target) = favorite_target(&pane) else { return };
+        let before = self.favorites.borrow().len();
+        self.favorites.borrow_mut().retain(|f| !same_path(f, &target));
+        if self.favorites.borrow().len() == before {
+            pane.flash_status("Cet élément n'est pas dans les favoris.".into());
+            return;
+        }
+        self.save_favorites();
+        pane.sync_global();
+        pane.flash_status("Retiré des favoris".into());
     }
 
     fn remove_favorite(self: &Rc<Self>) {
@@ -1751,6 +1890,273 @@ impl App {
         self.ui.set_has_selection(!pane.model.selected().is_empty());
         self.ui.set_can_create(pane.current_path().is_some());
         self.ui.set_can_paste(fx_win::clipboard::has_files());
+    }
+
+    /// Calcule d'office, en arrière-plan, la taille des dossiers affichés (colonne Taille).
+    ///
+    /// Un seul parcours à la fois, dans l'ordre d'affichage, annulé au changement de dossier.
+    /// Seulement sur les disques locaux : un partage réseau, WSL ou un dossier OneDrive
+    /// (fichiers en ligne seulement) n'est jamais parcouru sans que l'utilisateur le demande
+    /// (Ctrl+Maj+S). Les jonctions et liens ne sont pas suivis.
+    pub(crate) fn auto_folder_sizes(self: &Rc<Self>, pane: &Rc<Pane>) {
+        use fx_core::folder::{ATTR_REPARSE_POINT, CloudState};
+        if !self.auto_sizes {
+            return;
+        }
+        let Some(path) = pane.current_path() else { return };
+        if !fx_win::shell::is_local_path(&path) {
+            return;
+        }
+        let Some(folder) = pane.model.folder() else { return };
+        let dirs: Vec<(Vec<u16>, PathBuf)> = pane
+            .model
+            .visible()
+            .into_iter()
+            .filter_map(|e| {
+                let en = folder.entry(e)?;
+                (en.is_dir() && en.attributes & ATTR_REPARSE_POINT == 0 && matches!(en.cloud_state(), CloudState::None))
+                    .then(|| (folder.name(e).to_vec(), folder.child_path(e)))
+            })
+            .take(1000)
+            .collect();
+        if dirs.is_empty() {
+            return;
+        }
+        // Le jeton rejoint les calculs de la liste : le prochain chargement les annule tous.
+        let token = Arc::new(fx_core::size::SizeProgress::default());
+        pane.st.borrow_mut().size_jobs.push(token.clone());
+        let (pid, generation) = (pane.id, pane.generation.get());
+        let source: Arc<dyn DirSource> = self.source.clone();
+        fx_core::size::run_queue(source, dirs, token, move |name, bytes, done| {
+            let name = name.to_vec();
+            post_pane(pid, move |p| {
+                if p.generation.get() == generation {
+                    p.model.set_dir_size(&name, bytes, done);
+                }
+            });
+        });
+    }
+
+    // ------------------------------------------------------------------ menu contextuel
+
+    /// Affiche le menu contextuel de l'application à la position écran (`sx`, `sy`).
+    pub(crate) fn open_context_menu(self: &Rc<Self>, pane: &Rc<Pane>, background: bool, sx: i32, sy: i32) {
+        use crate::ctxmenu::Context;
+        // Accueil et « Ce PC » ne sont pas des dossiers : rien à proposer.
+        if pane.current_path().is_none() {
+            return;
+        }
+        let (count, has_dir, single_dir) = if background {
+            (0, false, false)
+        } else {
+            let sel = pane.model.selected();
+            let dirs = pane
+                .model
+                .folder()
+                .map(|f| sel.iter().filter(|&&e| f.entry(e).is_some_and(|x| x.is_dir())).count())
+                .unwrap_or(0);
+            (sel.len(), dirs > 0, sel.len() == 1 && dirs == 1)
+        };
+        if !background && count == 0 {
+            return;
+        }
+        // « Favoris » vise un élément précis : la sélection multiple n'en désigne aucun.
+        let pinned = if background || count == 1 {
+            favorite_target(pane).map(|t| self.favorites.borrow().iter().any(|f| same_path(f, &t)))
+        } else {
+            None
+        };
+        let base = Context {
+            background,
+            count,
+            has_dir,
+            single_dir,
+            can_paste: fx_win::clipboard::has_files(),
+            pinned,
+            icons_view: pane.ui_snapshot().view_mode == 1,
+            shell: Vec::new(),
+        };
+        // Position du clic dans la fenêtre, en pixels logiques.
+        let scale = self.ui.window().scale_factor().max(0.5);
+        let (cx, cy) = fx_win::shell::screen_to_client(self.hwnd.get().unwrap_or(0), sx, sy);
+        let seq = self.ctx_seq.get() + 1;
+        self.ctx_seq.set(seq);
+        *self.ctx_menu.borrow_mut() = Some(CtxState {
+            pane: pane.id,
+            background,
+            screen: (sx, sy),
+            cursor: (cx as f32 / scale, cy as f32 / scale),
+            seq,
+            shown: false,
+            base,
+        });
+        // Les extensions du Shell (« Ouvrir avec Code »…) sont interrogées sur un thread à part :
+        // le menu s'affiche dès qu'elles ont répondu, sans attendre au-delà de 350 ms (une
+        // extension lente ne gèle jamais le menu) ; les entrées tardives s'y ajoutent.
+        let folder = pane.current_path().unwrap_or_default();
+        let paths = if background { Vec::new() } else { pane.selected_paths() };
+        let posted = self.menu_host.0.as_ref().is_some_and(|h| {
+            h.post(move |ctx| {
+                let entries = fx_win::shell_entries::prepare(ctx, &folder, &paths);
+                post(move |a| a.on_ctx_entries(seq, entries));
+            })
+        });
+        if posted {
+            slint::Timer::single_shot(Duration::from_millis(350), move || with_app(|a| a.show_ctx(seq)));
+        } else {
+            self.show_ctx(seq);
+        }
+    }
+
+    /// Les extensions du Shell ont répondu : elles rejoignent le menu (affiché ou à afficher).
+    fn on_ctx_entries(&self, seq: u64, entries: Vec<fx_win::shell_entries::ShellEntry>) {
+        let shown = {
+            let mut g = self.ctx_menu.borrow_mut();
+            let Some(st) = g.as_mut().filter(|s| s.seq == seq) else { return };
+            st.base.shell = entries
+                .into_iter()
+                .map(|e| crate::ctxmenu::ShellItem {
+                    index: e.index,
+                    label: e.label,
+                    icon: e.icon,
+                    verb: e.verb,
+                })
+                .collect();
+            st.shown
+        };
+        if shown {
+            self.update_ctx_menu(false);
+        } else {
+            self.show_ctx(seq);
+        }
+    }
+
+    /// Affiche le menu `seq` s'il ne l'est pas déjà (réponse des extensions ou délai écoulé).
+    fn show_ctx(&self, seq: u64) {
+        {
+            let mut g = self.ctx_menu.borrow_mut();
+            let Some(st) = g.as_mut().filter(|s| s.seq == seq && !s.shown) else { return };
+            st.shown = true;
+        }
+        self.update_ctx_menu(true);
+        self.ui.invoke_show_context_menu();
+    }
+
+    /// Recalcule les entrées et la position du menu courant. `reset_hot` : repart sans entrée
+    /// active (affichage) plutôt que de garder celle de la souris ou du clavier (mise à jour).
+    fn update_ctx_menu(&self, reset_hot: bool) {
+        use crate::ctxmenu;
+        let (items, cursor) = {
+            let g = self.ctx_menu.borrow();
+            let Some(st) = g.as_ref() else { return };
+            (ctxmenu::build(&st.base), st.cursor)
+        };
+        let to_model = |quick: bool| -> ModelRc<MenuItem> {
+            let v: Vec<MenuItem> = items
+                .iter()
+                .filter(|i| i.quick == quick)
+                .map(|i| MenuItem {
+                    id: i.id(),
+                    label: i.label.as_str().into(),
+                    glyph: i.glyph.into(),
+                    hint: i.hint.into(),
+                    enabled: i.enabled,
+                    separator: i.is_separator(),
+                    has_icon: i.icon.is_some(),
+                    icon: i.icon.as_ref().map(menu_icon).unwrap_or_default(),
+                })
+                .collect();
+            ModelRc::new(VecModel::from(v))
+        };
+        let window = self.ui.window();
+        let scale = window.scale_factor().max(0.5);
+        let size = window.size();
+        let (x, y) = ctxmenu::place(
+            cursor,
+            (ctxmenu::WIDTH, ctxmenu::height(&items)),
+            (size.width as f32 / scale, size.height as f32 / scale),
+        );
+        self.ui.set_ctx_quick(to_model(true));
+        self.ui.set_ctx_items(to_model(false));
+        self.ui.set_ctx_x(x);
+        self.ui.set_ctx_y(y);
+        if reset_hot {
+            self.ui.set_ctx_hot(-1);
+        }
+    }
+
+    /// Flèches haut et bas dans le menu contextuel.
+    fn ctx_navigate(&self, delta: i32) {
+        // Même ordre que `ctx-hot` : la rangée d'icônes, puis les entrées.
+        let selectable: Vec<bool> = slint::Model::iter(&self.ui.get_ctx_quick())
+            .chain(slint::Model::iter(&self.ui.get_ctx_items()))
+            .map(|i| i.enabled && !i.separator)
+            .collect();
+        let next = crate::ctxmenu::next_hot(&selectable, self.ui.get_ctx_hot(), delta);
+        self.ui.set_ctx_hot(next);
+    }
+
+    /// Action choisie dans le menu contextuel, appliquée au volet où le clic a eu lieu.
+    fn context_action(self: &Rc<Self>, id: i32) {
+        use crate::ctxmenu::{Action, SHELL_BASE};
+        let shell_index = (id >= SHELL_BASE).then(|| (id - SHELL_BASE) as u32);
+        let action = Action::from_id(id);
+        if action.is_none() && shell_index.is_none() {
+            return;
+        }
+        let Some(state) = self.ctx_menu.borrow_mut().take() else { return };
+        let Some(pane) = self.find_pane(state.pane) else { return };
+        // Les commandes partagées agissent sur le volet actif : c'est celui du clic.
+        if let Some(slot) = pane.slot.get() {
+            self.set_active_pane(slot);
+        }
+        pane.ui_focus_list();
+        // Commande d'une extension du Shell : exécutée sur le thread qui l'a préparée.
+        if let Some(index) = shell_index {
+            let owner = self.hwnd.get().unwrap_or(0);
+            let (x, y) = state.screen;
+            let pid = state.pane;
+            let posted = self.menu_host.0.as_ref().is_some_and(|h| {
+                h.post(move |_| {
+                    if let Err(e) = fx_win::shell_entries::invoke(index, owner, x, y) {
+                        post_pane(pid, move |p| p.flash_status(format!("Commande du menu : {e}")));
+                    }
+                })
+            });
+            if !posted {
+                pane.flash_status("Le service des extensions de menu est indisponible.".into());
+            }
+            return;
+        }
+        let Some(action) = action else { return };
+        match action {
+            Action::Open => pane.open_selection(),
+            Action::OpenNewTab => {
+                if let Some(folder) = pane.model.folder()
+                    && let [e] = pane.model.selected()[..]
+                    && folder.entry(e).is_some_and(|x| x.is_dir())
+                {
+                    self.open_tab(folder.child_path(e), None, false, false);
+                }
+            }
+            Action::Cut => pane.clipboard_set(true),
+            Action::Copy => pane.clipboard_set(false),
+            Action::Paste => pane.paste(),
+            Action::Rename => pane.begin_rename(),
+            Action::Delete => pane.delete_selection(false),
+            Action::CopyPath => self.run_cmd(Cmd::CopyPath),
+            Action::Pin => self.run_cmd(Cmd::AddFavorite),
+            Action::Unpin => self.remove_favorite_target(),
+            Action::Terminal => self.run_cmd(Cmd::OpenTerminal),
+            Action::Properties => self.run_cmd(Cmd::Properties),
+            Action::NewFolder => self.run_cmd(Cmd::NewFolder),
+            Action::NewFile => self.run_cmd(Cmd::NewFile),
+            Action::Refresh => pane.refresh(),
+            Action::ToggleView => pane.toggle_view(),
+            Action::SelectAll => self.run_cmd(Cmd::SelectAll),
+            Action::FolderSize => self.run_cmd(Cmd::FolderSize),
+            Action::More => pane.show_menu(state.background, state.screen.0, state.screen.1),
+        }
     }
 
     /// Commandes de la barre d'outils (numéros de `command` dans app.slint).

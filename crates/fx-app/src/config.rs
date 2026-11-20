@@ -29,6 +29,9 @@ pub struct Config {
     /// Au lancement sans dossier : reprendre les onglets de la dernière session plutôt que la
     /// page d'accueil.
     pub restore_session: bool,
+    /// Tailles des dossiers calculées d'elles-mêmes en arrière-plan (disques locaux seulement)
+    /// et affichées dans la colonne Taille ; sinon, à la demande (Ctrl+Maj+S).
+    pub auto_folder_sizes: bool,
 }
 
 impl Default for Config {
@@ -43,6 +46,7 @@ impl Default for Config {
             icons_view: false,
             index_mft: false,
             restore_session: false,
+            auto_folder_sizes: true,
         }
     }
 }
@@ -81,9 +85,15 @@ index_mft = false
 # Au lancement sans dossier en argument : "home" (page d'accueil, défaut) ou "session" (reprendre
 # les onglets de la dernière session).
 startup = "home"
+
+# Taille des dossiers (colonne Taille) : "auto" (défaut) les calcule d'elle-même en arrière-plan,
+# un dossier après l'autre, sur les disques locaux seulement (ni réseau, ni WSL, ni OneDrive) ;
+# "manual" ne les calcule qu'à la demande (Ctrl+Maj+S ou menu contextuel).
+folder_sizes = "auto"
 "#;
 
-const KNOWN: [&str; 9] = [
+const KNOWN: [&str; 10] = [
+    "folder_sizes",
     "startup",
     "index_mft",
     "view",
@@ -178,6 +188,11 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 Some("session") => cfg.restore_session = true,
                 _ => bad(key, "\"home\" ou \"session\""),
             },
+            "folder_sizes" => match value.as_str() {
+                Some("auto") => cfg.auto_folder_sizes = true,
+                Some("manual") => cfg.auto_folder_sizes = false,
+                _ => bad(key, "\"auto\" ou \"manual\""),
+            },
             "view" => match value.as_str() {
                 Some("details") => cfg.icons_view = false,
                 Some("icons") => cfg.icons_view = true,
@@ -224,6 +239,16 @@ mod tests {
         assert_eq!(cfg.network_timeout, Duration::from_secs(3));
         assert_eq!(cfg.start_folder, Some(PathBuf::from(r"D:\Projets")));
         assert_eq!(cfg.log_level, "debug");
+    }
+
+    #[test]
+    fn folder_sizes_setting() {
+        assert!(Config::default().auto_folder_sizes);
+        assert!(!parse("folder_sizes = \"manual\"\n").0.auto_folder_sizes);
+        assert!(parse("folder_sizes = \"auto\"\n").0.auto_folder_sizes);
+        let (cfg, w) = parse("folder_sizes = \"parfois\"\n");
+        assert!(cfg.auto_folder_sizes, "valeur invalide : défaut conservé");
+        assert_eq!(w.len(), 1, "{w:?}");
     }
 
     #[test]

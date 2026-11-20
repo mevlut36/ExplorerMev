@@ -78,6 +78,18 @@ impl ShellHost {
     }
 }
 
+impl ShellHost {
+    /// Demande l'arrêt de l'hôte **sans attendre** sa fin : pour un hôte qui exécute du code
+    /// tiers (extensions de menu), qui pourrait être bloqué et empêcher la fermeture de
+    /// l'application. Le thread se termine seul, ou avec le processus.
+    pub fn detach(mut self) {
+        // SAFETY: voir `post`.
+        let _ = unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        // Le JoinHandle est abandonné : le thread est détaché, `drop` n'attend plus rien.
+        drop(self.thread.take());
+    }
+}
+
 impl Drop for ShellHost {
     fn drop(&mut self) {
         // SAFETY: voir `post`. WM_CLOSE détruit la fenêtre, ce qui termine la boucle.
@@ -114,6 +126,8 @@ fn host_main(rx: Receiver<Job>, ready: Sender<Result<isize, String>>) {
     }
     JOBS.with_borrow_mut(|j| *j = None);
     set_active_menu(None);
+    // Objets COM des extensions de menu : libérés avant OleUninitialize, sur ce thread.
+    crate::shell_entries::shutdown();
     // SAFETY: conserve le contenu du presse-papiers placé par ce thread après sa fin, puis
     // équilibre OleInitialize.
     unsafe {

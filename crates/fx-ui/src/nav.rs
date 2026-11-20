@@ -59,9 +59,10 @@ pub fn build(ready: impl FnOnce(Vec<NavEntry>) + Send + 'static) {
             }
         }
         out.push(NavEntry {
+            // Titre de section cliquable : ouvre la liste des lecteurs.
             label: "Ce PC".into(),
             glyph: "",
-            path: PathBuf::new(),
+            path: crate::home::this_pc_path(),
             header: true,
         });
         for (path, kind) in logical_drives() {
@@ -124,6 +125,9 @@ pub fn title_of(path: &Path) -> String {
     if crate::home::is_home(path) {
         return "Accueil".into();
     }
+    if crate::home::is_this_pc(path) {
+        return "Ce PC".into();
+    }
     if fx_core::wsl::is_root(path) {
         return "Linux".into();
     }
@@ -148,6 +152,9 @@ pub fn title_of(path: &Path) -> String {
 pub fn crumbs(path: &Path, drive_labels: &HashMap<PathBuf, String>) -> Vec<(String, PathBuf)> {
     if crate::home::is_home(path) {
         return vec![("Accueil".into(), crate::home::home_path())];
+    }
+    if crate::home::is_this_pc(path) {
+        return vec![("Ce PC".into(), crate::home::this_pc_path())];
     }
     let shown = fx_win::path::display_form(path);
     // Racine « Linux » : un segment lui est consacré.

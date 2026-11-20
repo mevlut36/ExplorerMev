@@ -6,7 +6,9 @@ use std::path::Path;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{ERROR_NOTIFY_ENUM_DIR, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_NOTIFY_ENUM_DIR, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE,
     FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME,
@@ -181,7 +183,14 @@ fn run(
                 None,
             )
         };
-        if issued.is_err() {
+        if let Err(e) = &issued {
+            // Système de fichiers sans notifications (partages WSL `\\wsl.localhost`, certains
+            // pilotes réseau ou virtuels) : le dossier n'est pas « disparu ». On renonce à le
+            // surveiller en silence : un événement `Gone` provoquerait un rechargement, qui
+            // relancerait une surveillance, qui échouerait à nouveau, sans fin.
+            if e.code() == ERROR_INVALID_FUNCTION.to_hresult() || e.code() == ERROR_NOT_SUPPORTED.to_hresult() {
+                return;
+            }
             pending.push(DirChange::Gone);
             on_batch(pending);
             return;

@@ -204,3 +204,37 @@ fn clipboard_copy_and_cut_paste_like_explorer() -> Res {
     assert!(!fx_win::clipboard::has_files());
     Ok(())
 }
+
+#[test]
+fn disk_space_of_system_drive_is_plausible_and_absent_drive_is_none() {
+    let root = std::env::var_os("SystemDrive")
+        .map(|d| PathBuf::from(format!("{}\\", d.to_string_lossy())))
+        .unwrap_or_else(|| PathBuf::from(r"C:\"));
+    let (free, total) = fx_win::shell::disk_space(&root).expect("espace du lecteur système");
+    assert!(total > 0 && free <= total, "libre {free} / total {total}");
+    // Une lettre absente ne renvoie rien (jamais de panique ni de valeur inventée).
+    let absent = fx_win::shell::logical_drives()
+        .iter()
+        .map(|(p, _)| p.to_string_lossy().chars().next().unwrap_or('?').to_ascii_uppercase())
+        .collect::<Vec<_>>();
+    if let Some(letter) = ('D'..='Z').rev().find(|l| !absent.contains(l)) {
+        assert!(fx_win::shell::disk_space(&PathBuf::from(format!("{letter}:\\"))).is_none());
+    }
+}
+
+#[test]
+fn only_local_lettered_drives_are_local_paths() {
+    let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    assert!(fx_win::shell::is_local_path(&PathBuf::from(format!(r"{system}\Windows"))));
+    assert!(fx_win::shell::is_local_path(&PathBuf::from(format!(r"{}\", system.to_lowercase()))));
+    for p in [
+        r"\serveur\partage\dossier",
+        r"\wsl.localhost\Ubuntu\home",
+        r"\?\UNC\serveur\partage",
+        r"relatif\dossier",
+        "explorermev:accueil",
+        "",
+    ] {
+        assert!(!fx_win::shell::is_local_path(&PathBuf::from(p)), "{p}");
+    }
+}

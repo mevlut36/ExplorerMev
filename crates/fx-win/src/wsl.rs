@@ -12,7 +12,7 @@ use crate::win_e::{Key, WinEKey};
 const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
 
 /// Noms des sous-clés de `key`.
-fn subkeys(key: &Key) -> Vec<String> {
+pub(crate) fn subkeys(key: &Key) -> Vec<String> {
     let mut out = Vec::new();
     for index in 0u32.. {
         let mut buf = [0u16; 256];

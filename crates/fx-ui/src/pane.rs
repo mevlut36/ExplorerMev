@@ -145,6 +145,8 @@ pub(crate) struct UiState {
     pub view_mode: i32,
     /// Page d'accueil à la place de la liste.
     pub home: bool,
+    /// Page « Ce PC » (liste des lecteurs) à la place de la liste.
+    pub this_pc: bool,
 }
 
 impl Default for UiState {
@@ -162,6 +164,7 @@ impl Default for UiState {
             drop_row: -1,
             view_mode: 0,
             home: false,
+            this_pc: false,
         }
     }
 }
@@ -264,6 +267,7 @@ impl Pane {
                 ui.set_drop_row_1(s.drop_row);
                 ui.set_view_mode_1(s.view_mode);
                 ui.set_home_1(s.home);
+                ui.set_this_pc_1(s.this_pc);
             } else {
                 ui.set_status_0(s.status);
                 ui.set_error_text_0(s.error);
@@ -277,6 +281,7 @@ impl Pane {
                 ui.set_drop_row_0(s.drop_row);
                 ui.set_view_mode_0(s.view_mode);
                 ui.set_home_0(s.home);
+                ui.set_this_pc_0(s.this_pc);
             }
         });
     }
@@ -424,6 +429,8 @@ impl Pane {
                 .collect();
         let shown = if crate::home::is_home(&path) {
             PathBuf::from("Accueil")
+        } else if crate::home::is_this_pc(&path) {
+            PathBuf::from("Ce PC")
         } else {
             fx_win::path::display_form(&path)
         };
@@ -433,7 +440,7 @@ impl Pane {
             ui.set_folder_title(title.into());
             ui.set_can_back(can_back);
             ui.set_can_forward(can_forward);
-            ui.set_can_up(parent_of(&path).is_some());
+            ui.set_can_up(parent_of(&path).is_some() || crate::home::is_drive_root(&path));
             ui.set_crumbs(ModelRc::new(VecModel::from(crumbs)));
             ui.set_filter_text(filter_text.into());
         });
@@ -464,13 +471,13 @@ impl Pane {
 }
 
 impl Pane {
-    /// Dossier affiché, `None` sur la page d'accueil (qui n'est pas un dossier : toutes les actions
-    /// sur le disque sont alors sans effet).
+    /// Dossier affiché, `None` sur la page d'accueil ou « Ce PC » (qui ne sont pas des dossiers :
+    /// toutes les actions sur le disque sont alors sans effet).
     pub(crate) fn current_path(&self) -> Option<PathBuf> {
-        self.location().filter(|p| !crate::home::is_home(p))
+        self.location().filter(|p| !crate::home::is_virtual(p))
     }
 
-    /// Emplacement affiché : un dossier ou la page d'accueil (adresse, onglets, session).
+    /// Emplacement affiché : un dossier, la page d'accueil ou « Ce PC » (adresse, onglets, session).
     pub(crate) fn location(&self) -> Option<PathBuf> {
         self.history.borrow().current().map(Path::to_path_buf)
     }
@@ -479,12 +486,17 @@ impl Pane {
         self.location().is_some_and(|p| crate::home::is_home(&p))
     }
 
-    /// Affiche la page d'accueil dans ce volet.
-    fn show_home(self: &Rc<Self>, push: bool) {
+    pub(crate) fn is_this_pc(&self) -> bool {
+        self.location().is_some_and(|p| crate::home::is_this_pc(&p))
+    }
+
+    /// Affiche un emplacement virtuel (accueil ou « Ce PC ») dans ce volet.
+    fn show_virtual(self: &Rc<Self>, path: PathBuf, push: bool) {
+        let this_pc = crate::home::is_this_pc(&path);
         self.generation.set(self.generation.get() + 1);
         self.loader.cancel();
         if push {
-            self.history.borrow_mut().navigate(crate::home::home_path());
+            self.history.borrow_mut().navigate(path);
         }
         {
             let mut st = self.st.borrow_mut();
@@ -508,7 +520,10 @@ impl Pane {
         self.ui_filtering(false);
         self.ui_loading(false);
         self.ui_status(SharedString::new());
-        self.ui_with(|u| u.home = true);
+        self.ui_with(|u| {
+            u.home = !this_pc;
+            u.this_pc = this_pc;
+        });
         self.ui_global(|ui| {
             ui.set_address_editing(false);
             ui.set_filter_text(SharedString::new());
@@ -516,13 +531,17 @@ impl Pane {
         self.sync_global();
         with_app(|a| {
             a.on_pane_location_changed();
-            a.on_home_shown();
+            if this_pc {
+                a.on_this_pc_shown();
+            } else {
+                a.on_home_shown();
+            }
         });
     }
 
     pub(crate) fn navigate(self: &Rc<Self>, path: PathBuf, push: bool, select: Vec<Vec<u16>>) {
-        if crate::home::is_home(&path) {
-            self.show_home(push);
+        if crate::home::is_virtual(&path) {
+            self.show_virtual(path, push);
             return;
         }
         let pid = self.id;
@@ -532,7 +551,10 @@ impl Pane {
             self.history.borrow_mut().navigate(path.clone());
         }
         self.ui_rename_row(-1);
-        self.ui_with(|u| u.home = false);
+        self.ui_with(|u| {
+            u.home = false;
+            u.this_pc = false;
+        });
         let spec = {
             let mut st = self.st.borrow_mut();
             st.complete = false;
@@ -623,6 +645,10 @@ impl Pane {
             self.navigate(crate::home::home_path(), true, Vec::new());
             return;
         }
+        if crate::home::is_this_pc_text(t) {
+            self.navigate(crate::home::this_pc_path(), true, Vec::new());
+            return;
+        }
         let path = std::path::absolute(t).unwrap_or_else(|_| PathBuf::from(t));
         if self
             .current_path()
@@ -655,12 +681,19 @@ impl Pane {
             // Comme l'Explorateur : on resélectionne le dossier d'où l'on vient.
             let select = cur.file_name().map(wide).into_iter().collect();
             self.navigate(parent, true, select);
+        } else if crate::home::is_drive_root(&cur) {
+            // Racine d'un lecteur : on remonte à « Ce PC ».
+            self.navigate(crate::home::this_pc_path(), true, Vec::new());
         }
     }
 
     pub(crate) fn refresh(self: &Rc<Self>) {
         if self.is_home() {
             with_app(|a| a.refresh_home());
+            return;
+        }
+        if self.is_this_pc() {
+            with_app(|a| a.refresh_this_pc());
             return;
         }
         let Some(cur) = self.current_path() else { return };
@@ -738,6 +771,9 @@ impl Pane {
                 }
                 self.update_status();
                 self.flush_queued();
+                // Tailles des dossiers : calculées d'office, un dossier après l'autre.
+                let pane = self.clone();
+                with_app(|a| a.auto_folder_sizes(&pane));
             }
             LoadEvent::Failed { generation, error } => {
                 if generation != self.generation.get() {
@@ -1045,7 +1081,7 @@ impl Pane {
                 self.model.update_selection(|s, v| s.right_click(v, row));
                 self.update_status();
                 let (x, y) = fx_win::shell::cursor_pos();
-                self.show_menu(false, x, y);
+                self.show_context(false, x, y);
             }
             _ => {}
         }
@@ -1099,7 +1135,7 @@ impl Pane {
                 self.model.update_selection(|s, _| s.clear());
                 self.update_status();
                 let (x, y) = fx_win::shell::cursor_pos();
-                self.show_menu(true, x, y);
+                self.show_context(true, x, y);
             }
             _ => {}
         }
@@ -1393,6 +1429,13 @@ impl Pane {
         }
     }
 
+    /// Menu contextuel de l'application, à la position écran (`x`, `y`) en pixels physiques.
+    pub(crate) fn show_context(self: &Rc<Self>, background: bool, x: i32, y: i32) {
+        let pane = self.clone();
+        with_app(|a| a.open_context_menu(&pane, background, x, y));
+    }
+
+    /// Menu natif de Windows (extensions tierces comprises) : « Afficher plus d'options ».
     pub(crate) fn show_menu(self: &Rc<Self>, background: bool, x: i32, y: i32) {
         let pid = self.id;
         let Some(folder_path) = self.current_path() else {
@@ -1434,7 +1477,7 @@ impl Pane {
             (lx * scale) as i32,
             (ly * scale) as i32,
         );
-        self.show_menu(row.is_none(), x, y);
+        self.show_context(row.is_none(), x, y);
     }
 
     pub(crate) fn on_menu_done(self: &Rc<Self>, r: Result<MenuOutcome, String>) {

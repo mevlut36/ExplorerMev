@@ -431,7 +431,7 @@ fn main() -> ExitCode {
         .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(r"C:\"));
     // Chemin absolu et normalisé (barres obliques, `..`) : le Shell n'accepte que cette forme.
-    let start = if start == fx_ui::home_path() {
+    let start = if start == fx_ui::home_path() || start == fx_ui::this_pc_path() {
         start
     } else {
         std::path::absolute(&start).unwrap_or(start)
@@ -478,6 +478,8 @@ fn main() -> ExitCode {
         // Sans dossier explicite, on reprend les onglets de la session précédente.
         // Reprise de session seulement si le réglage `startup = "session"` la demande.
         restore_session: !benching && explicit_path.is_none() && cfg.restore_session,
+        // Jamais pendant les mesures ni l'auto-test : rien ne doit perturber les chiffres.
+        auto_folder_sizes: !benching && cfg.auto_folder_sizes,
         data_dir: std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("ExplorerMev")),
         // Les modes de mesure ont leur propre cache (reproductibilité, pas de mélange).
         index_dir: std::env::var_os("LOCALAPPDATA").map(|d| {
