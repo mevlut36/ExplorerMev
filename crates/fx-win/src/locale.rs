@@ -7,6 +7,7 @@ use windows::Win32::Globalization::{
     DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, LCMAP_SORTKEY, LCMapStringEx, NORM_IGNORECASE,
     SORT_DIGITSASNUMBERS, TIME_NOSECONDS,
 };
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Shell::StrCmpLogicalW;
 use windows::core::PCWSTR;
@@ -59,6 +60,33 @@ pub fn format_filetime(ft: i64) -> Option<String> {
         out.push_str(&String::from_utf16_lossy(&buf[..n as usize - 1]));
     }
     Some(out)
+}
+
+/// Jour local (année, mois 1-12, jour 1-31) d'un FILETIME UTC, avec le décalage horaire (et
+/// l'heure d'été) en vigueur à cette date.
+pub fn local_date(ft: i64) -> Option<(i32, u32, u32)> {
+    if ft <= 0 {
+        return None;
+    }
+    let ft = FILETIME {
+        dwLowDateTime: ft as u32,
+        dwHighDateTime: (ft as u64 >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: pointeurs vers des structures locales initialisées, vivantes pendant les appels.
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some((i32::from(local.wYear), u32::from(local.wMonth), u32::from(local.wDay)))
+}
+
+/// Jour local d'aujourd'hui (voir [`local_date`]).
+pub fn local_today() -> Option<(i32, u32, u32)> {
+    // SAFETY: appel sans précondition, renvoie l'heure UTC courante.
+    let now = unsafe { GetSystemTimeAsFileTime() };
+    local_date((i64::from(now.dwHighDateTime) << 32) | i64::from(now.dwLowDateTime))
 }
 
 thread_local! {

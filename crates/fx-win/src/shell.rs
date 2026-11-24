@@ -318,3 +318,37 @@ pub fn fixed_ntfs_volumes() -> Vec<char> {
     }
     out
 }
+
+/// Dossier visé par le raccourci `.lnk` `lnk`, si sa cible est un dossier du système de fichiers.
+///
+/// Sert à ouvrir un raccourci de dossier dans la fenêtre courante, comme l'Explorateur, au lieu de
+/// laisser le Shell lancer une nouvelle fenêtre. Un raccourci vers un fichier, un programme ou un
+/// emplacement virtuel (« Ce PC »…) donne `None` : le Shell l'ouvre alors normalement. La cible
+/// est résolue sans recherche (`SLR_NOSEARCH`) ni boîte de dialogue ; l'appel peut toucher le
+/// disque ou le réseau : thread COM STA hors interface.
+pub fn link_folder_target(lnk: &Path) -> Option<PathBuf> {
+    use windows::Win32::Foundation::MAX_PATH;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
+    use windows::Win32::UI::Shell::{IShellLinkW, SLR_NO_UI, SLR_NOSEARCH, SLR_NOTRACK, SLR_NOUPDATE, ShellLink};
+    use windows::core::Interface;
+
+    let wide = crate::path::shell_path(lnk);
+    // SAFETY: objets COM possédés ; chaîne terminée par un nul vivante pendant l'appel ; tampon
+    // local de MAX_PATH unités UTF-16 dont la taille est transmise.
+    let target = unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        let flags = (SLR_NO_UI.0 | SLR_NOSEARCH.0 | SLR_NOTRACK.0 | SLR_NOUPDATE.0) as u32;
+        // Une cible déplacée ou absente : la résolution échoue, `GetPath` garde le chemin enregistré.
+        let _ = link.Resolve(HWND::default(), flags);
+        let mut buf = [0u16; MAX_PATH as usize];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if end == 0 {
+            return None;
+        }
+        PathBuf::from(OsString::from_wide(&buf[..end]))
+    };
+    target.is_dir().then_some(target)
+}

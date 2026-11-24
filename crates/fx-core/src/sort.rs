@@ -25,22 +25,26 @@ pub enum SortColumn {
 pub struct SortSpec {
     pub column: SortColumn,
     pub descending: bool,
+    /// Dossiers et fichiers mêlés (sinon les dossiers viennent toujours en premier) : tri par date
+    /// regroupé, où chaque groupe (« Aujourd'hui », « Hier »…) contient les deux.
+    pub mixed: bool,
 }
 
 impl SortSpec {
     /// Nouveau tri après un clic sur l'en-tête `column`, comme dans l'Explorateur : même
     /// colonne → inversion ; autre colonne → ordre par défaut de cette colonne (décroissant pour
-    /// la date, croissant sinon).
+    /// la date et la taille : le plus récent et le plus lourd d'abord ; croissant sinon).
     pub fn clicked(self, column: SortColumn) -> Self {
         if self.column == column {
             Self {
-                column,
                 descending: !self.descending,
+                ..self
             }
         } else {
             Self {
                 column,
-                descending: column == SortColumn::Modified,
+                descending: matches!(column, SortColumn::Modified | SortColumn::Size),
+                ..self
             }
         }
     }
@@ -111,10 +115,12 @@ pub fn sorted_order_with_keys(
 
     let cmp = |&a: &u32, &b: &u32| -> Ordering {
         let (ea, eb) = (&entries[a as usize], &entries[b as usize]);
-        // Dossiers toujours en premier, quel que soit le sens.
-        let dirs = eb.is_dir().cmp(&ea.is_dir());
-        if dirs != Ordering::Equal {
-            return dirs;
+        // Dossiers toujours en premier, quel que soit le sens (sauf tri mêlé).
+        if !spec.mixed {
+            let dirs = eb.is_dir().cmp(&ea.is_dir());
+            if dirs != Ordering::Equal {
+                return dirs;
+            }
         }
         let by_name = || keys.get(a).cmp(keys.get(b));
         let primary = match spec.column {
@@ -149,6 +155,26 @@ pub fn sorted_order_with_keys(
         order.sort_by(cmp);
     }
     order
+}
+
+/// Trie par taille calculée les dossiers de tête de `order` (ordre d'affichage « dossiers
+/// d'abord »). La taille d'un dossier n'est pas dans `Folder` : elle est calculée à part, par
+/// `size_of` (0 tant qu'elle n'est pas connue). Tri stable : à taille égale, l'ordre existant
+/// (par nom) est conservé. Sans effet pour un tri mêlé ou une autre colonne que la taille.
+pub fn reorder_dirs_by_size(folder: &Folder, order: &mut [u32], spec: SortSpec, size_of: impl Fn(u32) -> u64) {
+    if spec.column != SortColumn::Size || spec.mixed {
+        return;
+    }
+    let n = order
+        .iter()
+        .take_while(|&&e| folder.entry(e).is_some_and(|x| x.is_dir()))
+        .count();
+    let dirs = &mut order[..n];
+    if spec.descending {
+        dirs.sort_by_key(|&e| std::cmp::Reverse(size_of(e)));
+    } else {
+        dirs.sort_by_key(|&e| size_of(e));
+    }
 }
 
 #[cfg(test)]
@@ -202,6 +228,7 @@ mod tests {
         let s = SortSpec {
             column: SortColumn::Name,
             descending: false,
+            ..Default::default()
         };
         assert_eq!(
             names(&sample(), s),
@@ -214,6 +241,7 @@ mod tests {
         let s = SortSpec {
             column: SortColumn::Name,
             descending: true,
+            ..Default::default()
         };
         assert_eq!(
             names(&sample(), s),
@@ -226,6 +254,7 @@ mod tests {
         let s = SortSpec {
             column: SortColumn::Size,
             descending: false,
+            ..Default::default()
         };
         assert_eq!(
             names(&sample(), s),
@@ -234,10 +263,66 @@ mod tests {
     }
 
     #[test]
+    fn size_descending_puts_heaviest_files_first_after_dirs() {
+        let s = SortSpec {
+            column: SortColumn::Size,
+            descending: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            names(&sample(), s),
+            ["dossier a", "Dossier B", "b10.txt", "b2.png", "a2.txt"]
+        );
+    }
+
+    #[test]
+    fn mixed_sort_interleaves_dirs_and_files() {
+        // Dates : b10.txt 5, Dossier B 1, a2.txt 9, b2.png 9, dossier a 7.
+        let s = SortSpec {
+            column: SortColumn::Modified,
+            descending: true,
+            mixed: true,
+        };
+        assert_eq!(
+            names(&sample(), s),
+            ["a2.txt", "b2.png", "dossier a", "b10.txt", "Dossier B"]
+        );
+    }
+
+    #[test]
+    fn computed_folder_sizes_reorder_the_leading_directories_only() {
+        let f = sample();
+        let spec = |descending| SortSpec {
+            column: SortColumn::Size,
+            descending,
+            ..Default::default()
+        };
+        let sizes = |e: u32| match f.display_name(e).as_str() {
+            "Dossier B" => 900,
+            "dossier a" => 40,
+            _ => 0,
+        };
+        let shown = |order: &[u32]| order.iter().map(|&i| f.display_name(i)).collect::<Vec<_>>();
+        let mut order = sorted_order(&f, spec(true), &PortableCollator);
+        reorder_dirs_by_size(&f, &mut order, spec(true), sizes);
+        assert_eq!(shown(&order), ["Dossier B", "dossier a", "b10.txt", "b2.png", "a2.txt"]);
+        let mut order = sorted_order(&f, spec(false), &PortableCollator);
+        reorder_dirs_by_size(&f, &mut order, spec(false), sizes);
+        assert_eq!(shown(&order), ["dossier a", "Dossier B", "a2.txt", "b2.png", "b10.txt"]);
+        // Une autre colonne : l'ordre reste celui du tri.
+        let by_name = SortSpec::default();
+        let mut order = sorted_order(&f, by_name, &PortableCollator);
+        let before = order.clone();
+        reorder_dirs_by_size(&f, &mut order, by_name, sizes);
+        assert_eq!(order, before);
+    }
+
+    #[test]
     fn modified_descending_ties_by_name_ascending() {
         let s = SortSpec {
             column: SortColumn::Modified,
             descending: true,
+            ..Default::default()
         };
         assert_eq!(
             names(&sample(), s),
@@ -250,6 +335,7 @@ mod tests {
         let s = SortSpec {
             column: SortColumn::Type,
             descending: false,
+            ..Default::default()
         };
         assert_eq!(
             names(&sample(), s),
@@ -264,23 +350,34 @@ mod tests {
             s.clicked(SortColumn::Name),
             SortSpec {
                 column: SortColumn::Name,
-                descending: true
+                descending: true,
+                ..Default::default()
             }
         );
         assert_eq!(
             s.clicked(SortColumn::Modified),
             SortSpec {
                 column: SortColumn::Modified,
-                descending: true
+                descending: true,
+                ..Default::default()
             }
         );
+        // La taille commence par le plus lourd, comme la date par le plus récent.
         assert_eq!(
             s.clicked(SortColumn::Size),
             SortSpec {
                 column: SortColumn::Size,
-                descending: false
+                descending: true,
+                ..Default::default()
             }
         );
+        // Un second clic inverse ; le mode mêlé est conservé.
+        let mixed = SortSpec {
+            mixed: true,
+            ..SortSpec::default()
+        };
+        assert!(mixed.clicked(SortColumn::Size).clicked(SortColumn::Size).mixed);
+        assert!(!mixed.clicked(SortColumn::Size).clicked(SortColumn::Size).descending);
     }
 
     #[test]
@@ -306,6 +403,7 @@ mod tests {
             let spec = SortSpec {
                 column,
                 descending: false,
+                ..Default::default()
             };
             let par = sorted_order_with_keys(&f, spec, &keys, &PortableCollator);
             // Référence séquentielle : tri stable de la bibliothèque standard.

@@ -5,6 +5,7 @@
 //! Windows sont dans [`sys`] (feature `windows`, active par défaut).
 
 pub mod collate;
+pub mod dategroup;
 pub mod filter;
 pub mod folder;
 pub mod format;

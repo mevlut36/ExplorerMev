@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use fx_core::Folder;
+use fx_core::dategroup::{Civil, DateGroup, classify};
 use fx_core::format::{human_size, size_kb};
 use fx_core::selection::Selection;
 use slint::{
@@ -38,6 +39,54 @@ struct View {
     /// Ligne de chaque entrée (`u32::MAX` si masquée par le filtre).
     row_of: Vec<u32>,
     selection: Selection,
+    /// En-têtes de groupe (vue détails regroupée par date) : pour chacun, la ligne de `visible`
+    /// qu'il précède et son titre, par ordre croissant de ligne.
+    heads: Vec<(u32, &'static str)>,
+}
+
+/// En-têtes de groupe de `visible` (dans l'ordre affiché) : un en-tête à chaque changement de
+/// groupe de date de modification. Vide si `today` est inconnu.
+fn date_heads(folder: &Folder, visible: &[u32], today: Option<Civil>) -> Vec<(u32, &'static str)> {
+    let Some(today) = today else { return Vec::new() };
+    let mut heads: Vec<(u32, &'static str)> = Vec::new();
+    let mut last: Option<DateGroup> = None;
+    for (row, &e) in visible.iter().enumerate() {
+        let Some(entry) = folder.entry(e) else { continue };
+        let group = match fx_win::locale::local_date(entry.modified) {
+            Some((year, month, day)) => classify(Civil { year, month, day }, today),
+            None => DateGroup::Older,
+        };
+        if last != Some(group) {
+            heads.push((row as u32, group.label()));
+            last = Some(group);
+        }
+    }
+    heads
+}
+
+/// Ligne affichée de la ligne `row` de la vue : chaque en-tête situé à `row` ou avant s'intercale.
+fn to_display(heads: &[(u32, &'static str)], row: usize) -> usize {
+    row + heads.partition_point(|&(r, _)| r as usize <= row)
+}
+
+/// Ligne de la vue (`len` lignes) affichée à la ligne `display` ; `None` pour un en-tête ou au-delà.
+fn to_visible(heads: &[(u32, &'static str)], len: usize, display: usize) -> Option<usize> {
+    // Nombre d'en-têtes situés à la ligne affichée `display` ou avant (l'en-tête n° i est
+    // affiché à la ligne `r + i` : les `r` éléments qui le précèdent et les `i` en-têtes).
+    let k = heads
+        .iter()
+        .enumerate()
+        .take_while(|&(i, &(r, _))| r as usize + i <= display)
+        .count();
+    if k > 0 && heads[k - 1].0 as usize + (k - 1) == display {
+        return None;
+    }
+    let row = display - k;
+    (row < len).then_some(row)
+}
+
+fn today() -> Option<Civil> {
+    fx_win::locale::local_today().map(|(year, month, day)| Civil { year, month, day })
 }
 
 #[derive(Default)]
@@ -62,6 +111,9 @@ pub struct FolderModel {
     icon_px: Cell<u32>,
     /// Vue icônes (grille) plutôt que détails.
     grid: Cell<bool>,
+    /// Regroupement par date de modification (détails seulement) : des lignes d'en-tête
+    /// s'intercalent entre les éléments.
+    grouping: Cell<bool>,
     /// Colonnes de la grille (largeur du volet / largeur d'une tuile).
     cols: Cell<usize>,
     /// Notifications du modèle de lignes de grille ([`GridModel`]).
@@ -89,6 +141,7 @@ impl FolderModel {
             icon_px: Cell::new(16),
             dir_sizes: RefCell::default(),
             grid: Cell::new(false),
+            grouping: Cell::new(false),
             cols: Cell::new(1),
             grid_notify: ModelNotify::default(),
             grid_cache: RefCell::default(),
@@ -99,7 +152,7 @@ impl FolderModel {
     }
 
     fn row_changed(&self, row: usize) {
-        self.notify.row_changed(row);
+        self.notify.row_changed(self.display_row(row));
         if self.grid.get() {
             let cols = self.cols.get().max(1);
             let line = row / cols;
@@ -182,8 +235,44 @@ impl FolderModel {
         if grid != self.grid.get() {
             self.grid.set(grid);
             *self.icons.borrow_mut() = IconCache::default();
+            self.rebuild_heads();
             self.reset();
         }
+    }
+
+    /// Active ou non le regroupement par date (en-têtes entre les éléments, vue détails). Prend
+    /// effet à la prochaine vue affichée.
+    pub fn set_grouping(&self, on: bool) {
+        self.grouping.set(on);
+    }
+
+    fn rebuild_heads(&self) {
+        let mut v = self.view.borrow_mut();
+        v.heads = match (&v.folder, self.grouping.get() && !self.grid.get()) {
+            (Some(f), true) => date_heads(f, &v.visible, today()),
+            _ => Vec::new(),
+        };
+    }
+
+    /// Ligne affichée (liste de l'interface, en-têtes compris) de la ligne `row` de `visible`.
+    pub fn display_row(&self, row: usize) -> usize {
+        to_display(&self.view.borrow().heads, row)
+    }
+
+    /// Ligne de `visible` affichée à la ligne `display` de l'interface ; `None` pour un en-tête
+    /// de groupe ou une ligne hors liste.
+    pub fn visible_row(&self, display: usize) -> Option<usize> {
+        let v = self.view.borrow();
+        to_visible(&v.heads, v.visible.len(), display)
+    }
+
+    /// Plage de lignes affichées `[a, b]` -> lignes de `visible` qu'elle recouvre (`None` si elle
+    /// ne recouvre que des en-têtes).
+    pub fn visible_range(&self, a: usize, b: usize) -> Option<(usize, usize)> {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let first = (lo..=hi).find_map(|d| self.visible_row(d))?;
+        let last = (lo..=hi).rev().find_map(|d| self.visible_row(d))?;
+        Some((first, last))
     }
 
     pub fn columns(&self) -> usize {
@@ -235,8 +324,10 @@ impl FolderModel {
                 visible,
                 row_of,
                 selection,
+                heads: Vec::new(),
             };
         }
+        self.rebuild_heads();
         self.icons.borrow_mut().waiting.clear();
         self.reset();
     }
@@ -341,6 +432,11 @@ impl FolderModel {
         }
     }
 
+    /// Taille calculée du dossier `name` (0 tant qu'elle n'est pas connue).
+    pub fn dir_size(&self, name: &[u16]) -> u64 {
+        self.dir_sizes.borrow().get(name).map_or(0, |&(bytes, _)| bytes)
+    }
+
     pub fn clear_dir_sizes(&self) {
         self.dir_sizes.borrow_mut().clear();
     }
@@ -430,11 +526,19 @@ impl Model for FolderModel {
     type Data = Row;
 
     fn row_count(&self) -> usize {
-        self.view.borrow().visible.len()
+        let v = self.view.borrow();
+        v.visible.len() + v.heads.len()
     }
 
-    fn row_data(&self, row: usize) -> Option<Row> {
-        self.make_row(row, true)
+    fn row_data(&self, display: usize) -> Option<Row> {
+        if let Some(title) = self.header_at(display) {
+            return Some(Row {
+                name: title.into(),
+                header: true,
+                ..Default::default()
+            });
+        }
+        self.make_row(self.visible_row(display)?, true)
     }
 
     fn model_tracker(&self) -> &dyn ModelTracker {
@@ -443,6 +547,16 @@ impl Model for FolderModel {
 }
 
 impl FolderModel {
+    /// Titre de l'en-tête de groupe affiché à la ligne `display`, s'il y en a un.
+    fn header_at(&self, display: usize) -> Option<&'static str> {
+        let v = self.view.borrow();
+        v.heads
+            .iter()
+            .enumerate()
+            .find(|&(i, &(r, _))| r as usize + i == display)
+            .map(|(_, &(_, title))| title)
+    }
+
     /// Données affichables de la ligne `row` ; `request` : demander l'icône si elle manque.
     fn make_row(&self, row: usize, request: bool) -> Option<Row> {
         let (folder, index, selected, focused) = {
@@ -486,6 +600,7 @@ impl FolderModel {
             has_icon: icon.is_some(),
             icon: icon.unwrap_or_default(),
             fresh: self.fresh.borrow().contains(folder.name(index)),
+            header: false,
         })
     }
 }
@@ -546,5 +661,44 @@ impl Model for GridModel {
 
     fn model_tracker(&self) -> &dyn ModelTracker {
         &self.0.grid_notify
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 6 éléments, deux groupes : l'un avant la ligne 0, l'autre avant la ligne 4.
+    // Affichage : [G1, 0, 1, 2, 3, G2, 4, 5].
+    const HEADS: [(u32, &str); 2] = [(0, "A"), (4, "B")];
+
+    #[test]
+    fn rows_are_shifted_by_the_headers_before_them() {
+        let shown: Vec<usize> = (0..6).map(|r| to_display(&HEADS, r)).collect();
+        assert_eq!(shown, [1, 2, 3, 4, 6, 7]);
+        assert_eq!(to_display(&[], 3), 3, "sans groupe : identité");
+    }
+
+    #[test]
+    fn displayed_rows_map_back_to_items_or_headers() {
+        let back: Vec<Option<usize>> = (0..9).map(|d| to_visible(&HEADS, 6, d)).collect();
+        assert_eq!(
+            back,
+            [None, Some(0), Some(1), Some(2), Some(3), None, Some(4), Some(5), None],
+            "les en-têtes (0 et 5) et la ligne hors liste (8) ne désignent aucun élément"
+        );
+        for r in 0..6 {
+            assert_eq!(to_visible(&HEADS, 6, to_display(&HEADS, r)), Some(r), "aller-retour");
+        }
+        assert_eq!(to_visible(&[], 3, 2), Some(2));
+        assert_eq!(to_visible(&[], 3, 3), None);
+    }
+
+    #[test]
+    fn a_header_can_follow_another_directly_in_row_numbers() {
+        // Deux groupes d'un élément : [G1, 0, G2, 1].
+        let heads = [(0, "A"), (1, "B")];
+        let back: Vec<Option<usize>> = (0..4).map(|d| to_visible(&heads, 2, d)).collect();
+        assert_eq!(back, [None, Some(0), None, Some(1)]);
     }
 }

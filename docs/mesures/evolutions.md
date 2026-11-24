@@ -17,6 +17,24 @@ données de l'utilisateur (vérifié : favoris, apparence et session identiques 
 | Boutons de souris précédent / suivant | `MouseButton::Back` et `Forward` |
 | `\\wsl.localhost` | Racine « Linux » virtuelle, distributions dans le volet de gauche, fil d'Ariane, dossier parent, titres |
 | Page d'accueil | Accès rapide, épinglés (aussi dans le volet de gauche), récents ; page de départ par défaut |
+| Raccourci `.lnk` vers un dossier | S'ouvre dans la fenêtre courante (résolution de la cible par `IShellLinkW`, hors du thread d'interface) au lieu d'une nouvelle fenêtre |
+| Clic sur une colonne autre que le nom | Le rectangle de sélection partait du bord gauche de la ligne : un clic avec un léger tremblement de la main l'activait tout de suite ; il part maintenant du point d'appui (4 px de seuil) |
+| Tri par taille | Premier clic : du plus lourd au moins lourd, second clic : l'inverse ; les dossiers suivent leur taille calculée (réordonnés toutes les 250 ms au plus pendant que les tailles arrivent) |
+| Téléchargements par date | Tri propre au dossier (date décroissante, dossiers et fichiers mêlés) et en-têtes « Aujourd'hui », « Hier »… ; lignes d'en-tête intercalées dans le modèle de liste, avec conversion des numéros de ligne affichée / de la vue |
+| 7-Zip dans le menu contextuel | Entrée « 7-Zip » à tiroir (sous-menu du menu classique relu après `WM_INITMENUPOPUP`), « Retour » ; absente si 7-Zip n'est pas installé |
+| Menu contextuel | « Calculer la taille » retiré (commande toujours dans la palette et Ctrl+Maj+S) ; « Modifier dans le Bloc-notes » masqué pour les PDF |
+
+## `\\wsl.localhost\Ubuntu` : 2,4 s à la première ouverture
+
+Attendu : le coût est celui de la première demande au fournisseur `\\wsl.localhost` (qui démarre la
+machine virtuelle et la distribution si elles dorment), pas celui du code de l'application. Sonde
+`wsl_probe Ubuntu` (listage de la racine de la distribution, `cargo run -p fx-win --example
+wsl_probe -- Ubuntu`) : **2,47 s** au premier listage d'un processus neuf (distribution au repos),
+**420 ms** après ~75 s d'inactivité, **2 à 3 ms** pour les listages suivants, y compris dans un
+nouveau processus tant que la distribution tourne. Le temps passe dans l'appel système de lecture du
+dossier. Précharger la machine virtuelle au lancement de l'application coûterait de la mémoire à chaque
+démarrage, même sans ouvrir Linux : non fait. (Arrêt de la distribution pour une mesure à froid
+contrôlée : non fait, pour ne pas couper les sessions Linux de l'utilisateur.)
 
 ## Mesures de non-régression
 

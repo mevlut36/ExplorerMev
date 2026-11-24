@@ -54,6 +54,18 @@ pub(crate) fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().collect()
 }
 
+/// Tri de Téléchargements : le plus récent d'abord, dossiers et fichiers mêlés, regroupés par date.
+const DOWNLOADS_SPEC: SortSpec = SortSpec {
+    column: SortColumn::Modified,
+    descending: true,
+    mixed: true,
+};
+
+/// `path` est-il le dossier Téléchargements de l'utilisateur ?
+fn is_downloads(path: &Path) -> bool {
+    fx_win::shell::known_folder(fx_win::shell::KnownFolder::Downloads).is_some_and(|d| same_path(&d, path))
+}
+
 fn column_index(c: SortColumn) -> i32 {
     match c {
         SortColumn::Name => 0,
@@ -97,6 +109,13 @@ pub(crate) struct State {
     pub load_spec: SortSpec,
     /// Tri voulu par l'utilisateur.
     pub spec: SortSpec,
+    /// Le dossier affiché est Téléchargements : il a son propre tri (par date, regroupé), mémorisé
+    /// à part de celui des autres dossiers.
+    pub in_downloads: bool,
+    /// Tri des autres dossiers, remisé pendant qu'on est dans Téléchargements.
+    pub other_spec: SortSpec,
+    /// Tri de Téléchargements, remisé pendant qu'on est ailleurs (`None` : celui par défaut).
+    pub downloads_spec: Option<SortSpec>,
     pub filter: Filter,
     /// Texte du filtre (restitué dans la barre quand le volet redevient actif).
     pub filter_text: String,
@@ -188,6 +207,8 @@ pub(crate) struct Pane {
     pub paint_wait: Cell<u8>,
     pub saved_scroll: Cell<f32>,
     pub ui_state: RefCell<UiState>,
+    /// Un nouveau tri des dossiers par taille est programmé (les tailles arrivent au compte-gouttes).
+    pub size_resort_pending: Cell<bool>,
 }
 
 impl Pane {
@@ -209,6 +230,7 @@ impl Pane {
             paint_wait: Cell::new(0),
             saved_scroll: Cell::new(0.0),
             ui_state: RefCell::default(),
+            size_resort_pending: Cell::new(false),
         }
     }
 
@@ -306,7 +328,16 @@ impl Pane {
     fn ui_sort_descending(&self, d: bool) {
         self.ui_with(|u| u.sort_descending = d);
     }
+    /// Ligne affichée (en-têtes de groupe compris) de la ligne `r` de la vue ; -1 reste -1.
+    fn display_of(&self, r: i32) -> i32 {
+        usize::try_from(r).map_or(r, |v| self.model.display_row(v) as i32)
+    }
+    /// Ligne de la vue pour une ligne affichée ; `None` pour un en-tête de groupe ou -1.
+    fn view_row(&self, display: i32) -> Option<usize> {
+        usize::try_from(display).ok().and_then(|d| self.model.visible_row(d))
+    }
     fn ui_rename_row(&self, r: i32) {
+        let r = self.display_of(r);
         self.ui_with(|u| u.rename_row = r);
     }
     fn ui_rename_text(&self, s: SharedString) {
@@ -316,6 +347,7 @@ impl Pane {
         self.ui_with(|u| u.rename_stem = n);
     }
     pub(crate) fn ui_drop_row(&self, r: i32) {
+        let r = self.display_of(r);
         self.ui_with(|u| u.drop_row = r);
     }
     fn ui_filtering(&self, b: bool) {
@@ -323,6 +355,7 @@ impl Pane {
     }
 
     fn ui_scroll_to_row(&self, row: i32) {
+        let row = self.display_of(row);
         if let Some(slot) = self.slot.get() {
             with_ui(|ui| ui.invoke_scroll_to_row(slot as i32, row));
         }
@@ -348,6 +381,7 @@ impl Pane {
         with_ui(|ui| ui.invoke_row_anchor_x(slot)).unwrap_or(0.0)
     }
     fn ui_row_anchor_y(&self, row: i32) -> f32 {
+        let row = self.display_of(row);
         let slot = self.slot.get().unwrap_or(0) as i32;
         with_ui(|ui| ui.invoke_row_anchor_y(slot, row)).unwrap_or(0.0)
     }
@@ -514,6 +548,7 @@ impl Pane {
                 j.cancel();
             }
         }
+        self.switch_sort_for(false);
         self.model.clear();
         self.ui_rename_row(-1);
         self.ui_error(SharedString::new());
@@ -555,6 +590,7 @@ impl Pane {
             u.home = false;
             u.this_pc = false;
         });
+        self.switch_sort_for(is_downloads(&path));
         let spec = {
             let mut st = self.st.borrow_mut();
             st.complete = false;
@@ -608,6 +644,30 @@ impl Pane {
                 }
             })
         });
+    }
+
+    /// Bascule entre le tri de Téléchargements (par date, regroupé en « Aujourd'hui », « Hier »…)
+    /// et celui des autres dossiers, chacun gardé de son côté ; met à jour l'indicateur de tri et
+    /// le regroupement.
+    fn switch_sort_for(&self, downloads: bool) {
+        let spec = {
+            let mut st = self.st.borrow_mut();
+            if st.in_downloads != downloads {
+                if downloads {
+                    st.other_spec = st.spec;
+                    st.spec = st.downloads_spec.unwrap_or(DOWNLOADS_SPEC);
+                } else {
+                    st.downloads_spec = Some(st.spec);
+                    st.spec = st.other_spec;
+                }
+                st.in_downloads = downloads;
+                st.view_version += 1;
+            }
+            st.spec
+        };
+        self.ui_sort_column(column_index(spec.column));
+        self.ui_sort_descending(spec.descending);
+        self.model.set_grouping(spec.mixed);
     }
 
     /// Abandonne le chargement en cours (Échap, délai dépassé), y compris une E/S bloquée.
@@ -966,16 +1026,69 @@ impl Pane {
         if r.generation != self.generation.get() || r.seq != self.view_seq.get() {
             return;
         }
-        if let Some(order) = r.order {
+        let mut visible = r.visible;
+        if let Some(mut order) = r.order {
+            self.order_dirs_by_size(r.spec, &mut order);
             let mut st = self.st.borrow_mut();
             st.order = Arc::new(order);
             st.load_spec = r.spec;
         }
-        self.model.set_visible(r.visible);
+        self.order_dirs_by_size(r.spec, &mut visible);
+        self.model.set_grouping(r.spec.mixed);
+        self.model.set_visible(visible);
         if let Some(row) = self.model.selection().focus_row(&self.model.visible()) {
             self.ui_scroll_to_row(row as i32);
         }
         self.update_status();
+    }
+
+    /// Tri par taille : les dossiers de tête de `order` suivent leur taille calculée (0 tant
+    /// qu'elle est inconnue) ; sans effet pour les autres tris.
+    fn order_dirs_by_size(&self, spec: SortSpec, order: &mut [u32]) {
+        if spec.column != SortColumn::Size {
+            return;
+        }
+        if let Some(folder) = self.model.folder() {
+            fx_core::sort::reorder_dirs_by_size(&folder, order, spec, |e| self.model.dir_size(folder.name(e)));
+        }
+    }
+
+    /// Une taille de dossier vient d'arriver : si la liste est triée par taille, les dossiers
+    /// sont réordonnés (regroupé : un seul réordonnancement toutes les 250 ms, les tailles
+    /// arrivant au compte-gouttes).
+    pub(crate) fn dir_sizes_changed(self: &Rc<Self>) {
+        let wanted = {
+            let st = self.st.borrow();
+            st.complete && st.spec.column == SortColumn::Size && !st.spec.mixed
+        };
+        if !wanted || self.size_resort_pending.replace(true) {
+            return;
+        }
+        let id = self.id;
+        slint::Timer::single_shot(Duration::from_millis(250), move || {
+            with_pane(id, |p| {
+                p.size_resort_pending.set(false);
+                p.apply_dir_size_order();
+            })
+        });
+    }
+
+    fn apply_dir_size_order(self: &Rc<Self>) {
+        let (spec, mut order) = {
+            let st = self.st.borrow();
+            (st.spec, st.order.as_ref().clone())
+        };
+        if spec.column != SortColumn::Size || spec.mixed {
+            return;
+        }
+        let mut visible = self.model.visible();
+        let before = visible.clone();
+        self.order_dirs_by_size(spec, &mut visible);
+        self.order_dirs_by_size(spec, &mut order);
+        self.st.borrow_mut().order = Arc::new(order);
+        if visible != before {
+            self.model.set_visible(visible);
+        }
     }
 
     pub(crate) fn sort_by(self: &Rc<Self>, column: i32) {
@@ -988,11 +1101,15 @@ impl Pane {
         let spec = {
             let mut st = self.st.borrow_mut();
             st.spec = st.spec.clicked(column);
+            // Téléchargements : dossiers et fichiers mêlés, regroupés par date, tant que le tri
+            // est par date ; sinon, les dossiers d'abord comme partout.
+            st.spec.mixed = st.in_downloads && st.spec.column == SortColumn::Modified;
             st.view_version += 1;
             st.spec
         };
         self.ui_sort_column(column_index(spec.column));
         self.ui_sort_descending(spec.descending);
+        self.model.set_grouping(spec.mixed);
         self.recompute_view(true);
     }
 
@@ -1032,7 +1149,14 @@ impl Pane {
     }
 
     pub(crate) fn row_pointer(self: &Rc<Self>, row: i32, kind: i32, ctrl: bool, shift: bool, on_name: bool) {
-        let Ok(row) = usize::try_from(row) else { return };
+        // Une ligne d'en-tête de groupe n'est pas un élément : rien à sélectionner ni à ouvrir ;
+        // un clic droit y ouvre le menu du dossier, comme dans le vide.
+        let Some(row) = self.view_row(row) else {
+            if kind == 3 {
+                self.background_pointer(3, ctrl, shift);
+            }
+            return;
+        };
         match kind {
             0 => {
                 let already = self
@@ -1189,13 +1313,18 @@ impl Pane {
             st.marquee_base.clone()
         };
         let (a, b) = (a.max(0) as usize, b.max(0) as usize);
-        self.model
-            .update_selection(|s, v| s.rectangle(v, a, b, base.as_ref()));
+        // Lignes affichées -> lignes de la vue (les en-têtes de groupe ne se sélectionnent pas).
+        match self.model.visible_range(a, b) {
+            Some((a, b)) => self
+                .model
+                .update_selection(|s, v| s.rectangle(v, a, b, base.as_ref())),
+            None => self.model.update_selection(|s, v| s.select_rows(v, &[], base.as_ref())),
+        }
         self.update_status();
     }
 
     pub(crate) fn drag_out(self: &Rc<Self>, row: i32) {
-        let Ok(row) = usize::try_from(row) else { return };
+        let Some(row) = self.view_row(row) else { return };
         if self.st.borrow().rename_entry.is_some() {
             return;
         }
@@ -1235,11 +1364,11 @@ impl Pane {
     /// Survol d'un glisser-déposer : `row` est la ligne sous le pointeur (-1 si aucune).
     pub(crate) fn drop_hover(self: &Rc<Self>, row: i32) -> Option<PathBuf> {
         let folder = self.model.folder();
-        if let (Ok(r), Some(folder)) = (usize::try_from(row), &folder)
+        if let (Some(r), Some(folder)) = (self.view_row(row), &folder)
             && let Some(e) = self.model.entry_at(r)
             && folder.entry(e).is_some_and(|en| en.is_dir())
         {
-            self.ui_drop_row(row);
+            self.ui_drop_row(r as i32);
             return Some(folder.child_path(e));
         }
         self.ui_drop_row(-1);
@@ -1419,6 +1548,23 @@ impl Pane {
             .take(16)
             .map(|&e| folder.child_path(e))
             .collect();
+        // Raccourci (.lnk) vers un dossier : on y va dans cette fenêtre, comme l'Explorateur, au
+        // lieu de laisser le Shell ouvrir une nouvelle fenêtre. Les autres raccourcis (programme,
+        // fichier, emplacement virtuel) s'ouvrent normalement.
+        if let [link] = &files[..]
+            && link.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        {
+            let link = link.clone();
+            self.host_post(move |_| {
+                if let Some(target) = fx_win::shell::link_folder_target(&link) {
+                    post_pane(pid, move |p| p.navigate(target, true, Vec::new()));
+                } else if let Err(e) = fx_win::shell::open(&link, owner) {
+                    let msg = format!("Impossible d'ouvrir « {} » : {}", link.display(), e.message());
+                    post_pane(pid, move |a| a.flash_status(msg));
+                }
+            });
+            return;
+        }
         for path in files {
             self.host_post(move |_| {
                 if let Err(e) = fx_win::shell::open(&path, owner) {

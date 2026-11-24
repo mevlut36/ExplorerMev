@@ -106,6 +106,9 @@ struct CtxState {
     screen: (i32, i32),
     /// Position du clic dans la fenêtre (pixels logiques).
     cursor: (f32, f32),
+    /// Coin haut-gauche du menu principal une fois placé : un sous-menu (7-Zip) s'ouvre au même
+    /// endroit au lieu de suivre le curseur.
+    anchor: Option<(f32, f32)>,
     /// Numéro du menu : écarte les réponses tardives d'un menu précédent.
     seq: u64,
     /// Le menu est affiché (les entrées d'extensions arrivées ensuite s'y ajoutent).
@@ -602,6 +605,17 @@ impl fx_win::dragdrop::DropHandler for UiDrop {
                 p.drop_files(dest, paths, effect);
             }
         });
+    }
+}
+
+/// Entrée d'extension du Shell, avec ses commandes de sous-menu (7-Zip), pour le menu contextuel.
+fn shell_item(e: fx_win::shell_entries::ShellEntry) -> crate::ctxmenu::ShellItem {
+    crate::ctxmenu::ShellItem {
+        index: e.index,
+        label: e.label,
+        icon: e.icon,
+        verb: e.verb,
+        children: e.children.into_iter().map(shell_item).collect(),
     }
 }
 
@@ -1932,6 +1946,7 @@ impl App {
             post_pane(pid, move |p| {
                 if p.generation.get() == generation {
                     p.model.set_dir_size(&name, bytes, done);
+                    p.dir_sizes_changed();
                 }
             });
         });
@@ -1946,8 +1961,8 @@ impl App {
         if pane.current_path().is_none() {
             return;
         }
-        let (count, has_dir, single_dir) = if background {
-            (0, false, false)
+        let (count, single_dir) = if background {
+            (0, false)
         } else {
             let sel = pane.model.selected();
             let dirs = pane
@@ -1955,7 +1970,7 @@ impl App {
                 .folder()
                 .map(|f| sel.iter().filter(|&&e| f.entry(e).is_some_and(|x| x.is_dir())).count())
                 .unwrap_or(0);
-            (sel.len(), dirs > 0, sel.len() == 1 && dirs == 1)
+            (sel.len(), sel.len() == 1 && dirs == 1)
         };
         if !background && count == 0 {
             return;
@@ -1969,12 +1984,12 @@ impl App {
         let base = Context {
             background,
             count,
-            has_dir,
             single_dir,
             can_paste: fx_win::clipboard::has_files(),
             pinned,
             icons_view: pane.ui_snapshot().view_mode == 1,
             shell: Vec::new(),
+            submenu: None,
         };
         // Position du clic dans la fenêtre, en pixels logiques.
         let scale = self.ui.window().scale_factor().max(0.5);
@@ -1986,6 +2001,7 @@ impl App {
             background,
             screen: (sx, sy),
             cursor: (cx as f32 / scale, cy as f32 / scale),
+            anchor: None,
             seq,
             shown: false,
             base,
@@ -2013,15 +2029,7 @@ impl App {
         let shown = {
             let mut g = self.ctx_menu.borrow_mut();
             let Some(st) = g.as_mut().filter(|s| s.seq == seq) else { return };
-            st.base.shell = entries
-                .into_iter()
-                .map(|e| crate::ctxmenu::ShellItem {
-                    index: e.index,
-                    label: e.label,
-                    icon: e.icon,
-                    verb: e.verb,
-                })
-                .collect();
+            st.base.shell = entries.into_iter().map(shell_item).collect();
             st.shown
         };
         if shown {
@@ -2046,10 +2054,14 @@ impl App {
     /// active (affichage) plutôt que de garder celle de la souris ou du clavier (mise à jour).
     fn update_ctx_menu(&self, reset_hot: bool) {
         use crate::ctxmenu;
-        let (items, cursor) = {
+        let (items, cursor, drawer_anchor) = {
             let g = self.ctx_menu.borrow();
             let Some(st) = g.as_ref() else { return };
-            (ctxmenu::build(&st.base), st.cursor)
+            (
+                ctxmenu::build(&st.base),
+                st.cursor,
+                st.base.submenu.and(st.anchor),
+            )
         };
         let to_model = |quick: bool| -> ModelRc<MenuItem> {
             let v: Vec<MenuItem> = items
@@ -2064,6 +2076,8 @@ impl App {
                     separator: i.is_separator(),
                     has_icon: i.icon.is_some(),
                     icon: i.icon.as_ref().map(menu_icon).unwrap_or_default(),
+                    submenu: i.submenu,
+                    keep: i.keep,
                 })
                 .collect();
             ModelRc::new(VecModel::from(v))
@@ -2071,11 +2085,19 @@ impl App {
         let window = self.ui.window();
         let scale = window.scale_factor().max(0.5);
         let size = window.size();
-        let (x, y) = ctxmenu::place(
-            cursor,
-            (ctxmenu::WIDTH, ctxmenu::height(&items)),
-            (size.width as f32 / scale, size.height as f32 / scale),
-        );
+        let menu = (ctxmenu::WIDTH, ctxmenu::height(&items));
+        let window = (size.width as f32 / scale, size.height as f32 / scale);
+        let (x, y) = match drawer_anchor {
+            // Sous-menu : même coin que le menu principal, ramené dans la fenêtre s'il déborde.
+            Some((ax, ay)) => ctxmenu::place_at((ax, ay), menu, window),
+            None => ctxmenu::place(cursor, menu, window),
+        };
+        if drawer_anchor.is_none()
+            && let Some(st) = self.ctx_menu.borrow_mut().as_mut()
+        {
+            st.anchor = Some((x, y));
+        }
+        self.ui.set_ctx_height(menu.1);
         self.ui.set_ctx_quick(to_model(true));
         self.ui.set_ctx_items(to_model(false));
         self.ui.set_ctx_x(x);
@@ -2103,6 +2125,24 @@ impl App {
         let action = Action::from_id(id);
         if action.is_none() && shell_index.is_none() {
             return;
+        }
+        // Tiroir (7-Zip) : le menu reste affiché, son contenu change.
+        {
+            let mut g = self.ctx_menu.borrow_mut();
+            if let Some(st) = g.as_mut() {
+                let opens = shell_index.filter(|&i| {
+                    st.base
+                        .shell
+                        .iter()
+                        .any(|s| s.index == i && !s.children.is_empty())
+                });
+                if opens.is_some() || action == Some(Action::Back) {
+                    st.base.submenu = opens;
+                    drop(g);
+                    self.update_ctx_menu(true);
+                    return;
+                }
+            }
         }
         let Some(state) = self.ctx_menu.borrow_mut().take() else { return };
         let Some(pane) = self.find_pane(state.pane) else { return };
@@ -2154,7 +2194,7 @@ impl App {
             Action::Refresh => pane.refresh(),
             Action::ToggleView => pane.toggle_view(),
             Action::SelectAll => self.run_cmd(Cmd::SelectAll),
-            Action::FolderSize => self.run_cmd(Cmd::FolderSize),
+            Action::Back => {}
             Action::More => pane.show_menu(state.background, state.screen.0, state.screen.1),
         }
     }
@@ -2585,8 +2625,8 @@ impl App {
                     .filter_map(|&e| p.model.folder().map(|f| f.display_name(e)))
                     .collect();
                 self.check(
-                    names == ["Dossier renommé", "bravo.txt", "charlie.log", "alpha.txt"],
-                    &format!("tri par taille, dossiers en premier ({names:?})"),
+                    names == ["Dossier renommé", "alpha.txt", "charlie.log", "bravo.txt"],
+                    &format!("tri par taille : du plus lourd au moins lourd, dossiers en premier ({names:?})"),
                 );
                 p.sort_by(0);
                 p.on_key("c", false, false, false);
@@ -3448,6 +3488,7 @@ fn poll_sizes(pane_id: u64, generation: u64, jobs: Vec<(Vec<u16>, Arc<fx_core::s
             for (name, job) in jobs {
                 let done = job.is_done();
                 p.model.set_dir_size(&name, job.bytes(), done);
+                p.dir_sizes_changed();
                 total += job.bytes();
                 if !done {
                     pending.push((name, job));

@@ -15,17 +15,17 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
-    ECF_HASSUBCOMMANDS, ECS_DISABLED, ECS_HIDDEN, ExtractIconExW, IContextMenu, IExplorerCommand,
+    ECF_HASSUBCOMMANDS, ECS_DISABLED, ECS_HIDDEN, ExtractIconExW, IContextMenu, IContextMenu3, IExplorerCommand,
     IShellItemArray, SHCreateShellItemArrayFromIDLists,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyIcon, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, HICON, HMENU, MENUITEMINFOW,
     MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
-    MIIM_STRING, MIIM_SUBMENU,
+    MIIM_STRING, MIIM_SUBMENU, WM_INITMENUPOPUP,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -47,11 +47,15 @@ pub struct ShellEntry {
     pub verb: String,
     /// Commande d'un paquet (nouveau menu de Windows 11) plutôt que du menu classique.
     pub modern: bool,
+    /// Sous-menu (7-Zip) : l'entrée n'est alors pas exécutable, ses `children` le sont.
+    pub children: Vec<ShellEntry>,
 }
 
 enum Slot {
     Modern(usize),
     Classic(u32),
+    /// Entrée qui ne fait qu'ouvrir un sous-menu.
+    Group,
 }
 
 struct Session {
@@ -330,9 +334,18 @@ fn modern_entries(
     out
 }
 
-/// Texte et attributs d'une entrée de `HMENU` : (identifiant, libellé, icône) si elle est
-/// utilisable (texte simple, active, sans sous-menu).
-fn menu_entry(hmenu: HMENU, pos: u32) -> Option<(u32, String, Option<IconImage>)> {
+/// Entrée lue dans un `HMENU` : identifiant, libellé, icône, et sous-menu éventuel.
+struct MenuEntry {
+    id: u32,
+    label: String,
+    icon: Option<IconImage>,
+    submenu: Option<HMENU>,
+}
+
+/// Texte et attributs d'une entrée de `HMENU` : utilisable si c'est du texte simple (ni filet ni
+/// dessin propriétaire), actif, dans la plage d'identifiants du Shell. Un sous-menu est signalé
+/// par `submenu` (son identifiant ne désigne pas de commande).
+fn read_menu_entry(hmenu: HMENU, pos: u32) -> Option<MenuEntry> {
     let mut buf = [0u16; 256];
     let mut info = MENUITEMINFOW {
         cbSize: size_of::<MENUITEMINFOW>() as u32,
@@ -344,13 +357,14 @@ fn menu_entry(hmenu: HMENU, pos: u32) -> Option<(u32, String, Option<IconImage>)
     // SAFETY: HMENU valide ; `info` et son tampon de texte sont locaux, de taille transmise.
     unsafe { GetMenuItemInfoW(hmenu, pos, true, &mut info) }.ok()?;
     let kind = info.fType.0;
-    if kind & MFT_SEPARATOR.0 != 0 || kind & MFT_OWNERDRAW.0 != 0 || !info.hSubMenu.is_invalid() {
+    if kind & MFT_SEPARATOR.0 != 0 || kind & MFT_OWNERDRAW.0 != 0 {
         return None;
     }
     if info.fState.0 & (MFS_DISABLED.0 | MFS_GRAYED.0) != 0 {
         return None;
     }
-    if !(ID_FIRST..=ID_LAST).contains(&info.wID) {
+    let submenu = (!info.hSubMenu.is_invalid()).then_some(info.hSubMenu);
+    if submenu.is_none() && !(ID_FIRST..=ID_LAST).contains(&info.wID) {
         return None;
     }
     let len = (info.cch as usize).min(buf.len());
@@ -360,7 +374,69 @@ fn menu_entry(hmenu: HMENU, pos: u32) -> Option<(u32, String, Option<IconImage>)
     let icon = (!(-1..=11).contains(&h))
         .then(|| menu_bitmap_image(HBITMAP(info.hbmpItem.0)))
         .flatten();
-    Some((info.wID, label, icon))
+    Some(MenuEntry {
+        id: info.wID,
+        label,
+        icon,
+        submenu,
+    })
+}
+
+/// Entrée de premier niveau utilisable : sans sous-menu (ceux-ci restent dans le menu natif).
+fn menu_entry(hmenu: HMENU, pos: u32) -> Option<(u32, String, Option<IconImage>)> {
+    let e = read_menu_entry(hmenu, pos)?;
+    e.submenu.is_none().then_some((e.id, e.label, e.icon))
+}
+
+/// Le libellé est-il celui du menu de 7-Zip (« 7-Zip », « 7-Zip ZS »…) ?
+fn is_sevenzip(label: &str) -> bool {
+    label.to_lowercase().contains("7-zip")
+}
+
+/// Commandes du sous-menu `sub` (en position `pos` du menu parent) : entrées simples, sans
+/// sous-sous-menu. Le Shell remplit certains sous-menus à l'ouverture seulement : on relaie
+/// `WM_INITMENUPOPUP`, comme la boucle de menu le ferait.
+fn submenu_commands(menu: &IContextMenu, sub: HMENU, pos: u32) -> Vec<MenuEntry> {
+    if let Ok(m3) = windows::core::Interface::cast::<IContextMenu3>(menu) {
+        // SAFETY: relais du message que la boucle de menu enverrait à l'ouverture du sous-menu.
+        let _ = unsafe { m3.HandleMenuMsg2(WM_INITMENUPOPUP, WPARAM(sub.0 as usize), LPARAM(pos as isize), None) };
+    }
+    // SAFETY: HMENU valide.
+    let n = unsafe { GetMenuItemCount(Some(sub)) }.max(0) as u32;
+    (0..n)
+        .filter_map(|i| read_menu_entry(sub, i))
+        .filter(|e| e.submenu.is_none() && !e.label.is_empty())
+        .collect()
+}
+
+/// Icône de 7-Zip : celle de `7zFM.exe` (gestionnaire de fichiers), dans les dossiers habituels.
+fn sevenzip_icon() -> Option<IconImage> {
+    ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|dir| PathBuf::from(dir).join("7-Zip").join("7zFM.exe"))
+        .find(|exe| exe.is_file())
+        .and_then(|exe| icon_from_ref(&exe.to_string_lossy()))
+}
+
+/// Extensions dont l'édition dans le Bloc-notes n'a pas de sens : « Modifier dans le Bloc-notes »
+/// n'est pas proposé pour elles.
+const NO_NOTEPAD_EXTENSIONS: [&str; 1] = ["pdf"];
+
+/// La sélection ne contient que des fichiers qu'on n'édite pas dans le Bloc-notes (PDF).
+fn excludes_notepad(items: &[PathBuf]) -> bool {
+    !items.is_empty()
+        && items.iter().all(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| NO_NOTEPAD_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        })
+}
+
+/// Commande « Modifier dans le Bloc-notes » (identifiant du paquet, ou libellé du menu classique).
+fn is_notepad_command(id: &str, label: &str) -> bool {
+    let label = label.to_lowercase();
+    id.eq_ignore_ascii_case("OpenInNotepad") || label.contains("bloc-notes") || label.contains("notepad")
 }
 
 /// Construit les entrées des extensions pour `items` (ou le fond de `folder` si vide) et garde la
@@ -376,20 +452,25 @@ pub fn prepare(ctx: &HostCtx, folder: &Path, items: &[PathBuf]) -> Vec<ShellEntr
         folder: folder.to_path_buf(),
     };
     let mut entries: Vec<ShellEntry> = Vec::new();
+    let no_notepad = excludes_notepad(items);
 
     // Commandes de paquets.
     match item_array(folder, items) {
         Ok(array) => {
             for (cmd, title, icon, id) in modern_entries(background, folder, items, &array) {
-                if entries.len() >= MAX_ENTRIES || entries.iter().any(|e| e.label.eq_ignore_ascii_case(&title)) {
+                if entries.len() >= MAX_ENTRIES
+                    || entries.iter().any(|e| e.label.eq_ignore_ascii_case(&title))
+                    || (no_notepad && is_notepad_command(&id, &title))
+                {
                     continue;
                 }
                 entries.push(ShellEntry {
-                    index: entries.len() as u32,
+                    index: session.slots.len() as u32,
                     label: title,
                     icon,
                     verb: id,
                     modern: true,
+                    children: Vec::new(),
                 });
                 session.slots.push(Slot::Modern(session.modern.len()));
                 session.modern.push(cmd);
@@ -408,6 +489,42 @@ pub fn prepare(ctx: &HostCtx, folder: &Path, items: &[PathBuf]) -> Vec<ShellEntr
             if query(&menu, hmenu, !background).is_ok() {
                 // SAFETY: HMENU valide.
                 let n = unsafe { GetMenuItemCount(Some(hmenu)) }.max(0) as u32;
+                // 7-Zip d'abord : son sous-menu devient une seule entrée à tiroir, qui ne doit
+                // pas être évincée par la limite d'entrées.
+                if !background {
+                    for pos in 0..n {
+                        let Some(e) = read_menu_entry(hmenu, pos) else { continue };
+                        let Some(sub) = e.submenu.filter(|_| is_sevenzip(&e.label)) else { continue };
+                        let commands = submenu_commands(&menu, sub, pos);
+                        if commands.is_empty() {
+                            continue;
+                        }
+                        let mut group = ShellEntry {
+                            index: session.slots.len() as u32,
+                            label: e.label,
+                            // Le menu de 7-Zip n'a pas d'image : on prend l'icône du programme.
+                            icon: e.icon.or_else(sevenzip_icon),
+                            verb: "7zip".into(),
+                            modern: false,
+                            children: Vec::new(),
+                        };
+                        session.slots.push(Slot::Group);
+                        for c in commands {
+                            let offset = c.id - ID_FIRST;
+                            group.children.push(ShellEntry {
+                                index: session.slots.len() as u32,
+                                label: c.label,
+                                icon: c.icon,
+                                verb: verb_of(&menu, offset).unwrap_or_default().to_lowercase(),
+                                modern: false,
+                                children: Vec::new(),
+                            });
+                            session.slots.push(Slot::Classic(offset));
+                        }
+                        entries.push(group);
+                        break;
+                    }
+                }
                 for pos in 0..n {
                     let Some((id, label, icon)) = menu_entry(hmenu, pos) else {
                         continue;
@@ -417,17 +534,19 @@ pub fn prepare(ctx: &HostCtx, folder: &Path, items: &[PathBuf]) -> Vec<ShellEntr
                     if entries.len() >= MAX_ENTRIES
                         || label.is_empty()
                         || HIDDEN_VERBS.contains(&verb.as_str())
+                        || (no_notepad && is_notepad_command(&verb, &label))
                         || modern_titles.iter().any(|t| same_command(&label, t))
                         || entries.iter().any(|e| e.label.eq_ignore_ascii_case(&label))
                     {
                         continue;
                     }
                     entries.push(ShellEntry {
-                        index: entries.len() as u32,
+                        index: session.slots.len() as u32,
                         label,
                         icon,
                         verb,
                         modern: false,
+                        children: Vec::new(),
                     });
                     session.slots.push(Slot::Classic(offset));
                 }
@@ -445,6 +564,7 @@ pub fn invoke(index: u32, owner: isize, x: i32, y: i32) -> Result<(), String> {
     SESSION.with_borrow(|s| {
         let session = s.as_ref().ok_or("le menu n'est plus disponible")?;
         match session.slots.get(index as usize).ok_or("entrée inconnue")? {
+            Slot::Group => Err("ce n'est pas une commande".to_string()),
             Slot::Modern(i) => {
                 let cmd = session.modern.get(*i).ok_or("commande inconnue")?;
                 // SAFETY: objet COM de la session, sur son thread d'origine ; tableau valide.
@@ -502,6 +622,27 @@ mod tests {
         assert!(!same_command("Ouvrir avec Visual Studio", "Ouvrir avec Code"));
         assert!(!same_command("Open Git Bash here", "Open Git GUI here"));
         assert!(!same_command("Analyser avec TreeSize Free", "Analyser avec Microsoft Defender"));
+    }
+
+    #[test]
+    fn notepad_is_not_offered_for_pdf_only() {
+        let pdf = |n: &str| PathBuf::from(n);
+        assert!(excludes_notepad(&[pdf("Doc.PDF")]));
+        assert!(excludes_notepad(&[pdf("a.pdf"), pdf("b.pdf")]));
+        assert!(!excludes_notepad(&[pdf("a.pdf"), pdf("b.txt")]));
+        assert!(!excludes_notepad(&[pdf("a.txt")]));
+        assert!(!excludes_notepad(&[pdf("README")]));
+        assert!(!excludes_notepad(&[]), "fond de dossier : rien à exclure");
+        assert!(is_notepad_command("OpenInNotepad", "Modifier dans le Bloc-notes"));
+        assert!(is_notepad_command("edit", "Modifier dans le Bloc-notes"));
+        assert!(!is_notepad_command("OpenWithCode", "Ouvrir avec Code"));
+    }
+
+    #[test]
+    fn sevenzip_menu_is_recognised_by_its_label() {
+        assert!(is_sevenzip("7-Zip"));
+        assert!(is_sevenzip("7-Zip ZS"));
+        assert!(!is_sevenzip("Ouvrir avec Code"));
     }
 
     #[test]

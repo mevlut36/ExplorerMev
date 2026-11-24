@@ -19,6 +19,8 @@ export struct Row {
     icon: image,
     // Créé à l'instant (nouveau dossier, collage…) : mis en évidence quelques secondes.
     fresh: bool,
+    // En-tête de groupe (« Aujourd'hui », « Hier »…) : `name` porte le titre, rien d'autre ne sert.
+    header: bool,
 }
 
 // Ligne de la vue icônes : `items` sont les éléments `first`, `first + 1`…
@@ -60,6 +62,9 @@ export struct MenuItem {
     // Image d'une extension du Shell (à la place du pictogramme).
     has-icon: bool,
     icon: image,
+    // Ouvre un sous-menu (chevron) ; keep : le menu reste affiché après le clic.
+    submenu: bool,
+    keep: bool,
 }
 
 export struct NavItem {
@@ -301,7 +306,7 @@ component FileRow inherits Rectangle {
     in property <length> w-size;
     // kind : 0 appui gauche, 1 relâchement gauche, 2 double-clic, 3 relâchement droit
     callback pointer(kind: int, ctrl: bool, shift: bool, on-name: bool);
-    callback drag-moved(content-x: length, content-y: length, on-name: bool);
+    callback drag-moved(content-x: length, content-y: length, press-x: length, press-y: length, on-name: bool);
     callback rename-commit(text: string);
     callback rename-cancel();
     height: Theme.row-height;
@@ -337,7 +342,7 @@ component FileRow inherits Rectangle {
         double-clicked => { root.pointer(2, false, false, true); }
         moved => {
             if self.pressed {
-                root.drag-moved(self.mouse-x, root.index * Theme.row-height + self.mouse-y, root.pressed-on-name);
+                root.drag-moved(self.mouse-x, root.index * Theme.row-height + self.mouse-y, self.pressed-x, root.index * Theme.row-height + self.pressed-y, root.pressed-on-name);
             }
         }
     }
@@ -347,7 +352,8 @@ component FileRow inherits Rectangle {
         y: 1px;
         height: parent.height - 2px;
         border-radius: 4px;
-        background: root.drop-target ? Theme.accent.transparentize(0.6)
+        background: root.data.header ? transparent
+            : root.drop-target ? Theme.accent.transparentize(0.6)
             : root.data.selected ? (ta.has-hover ? Theme.selected-hover : Theme.selected)
             : ta.has-hover ? Theme.hover : transparent;
         border-width: root.data.focused && root.list-has-focus ? 1px : 0px;
@@ -372,7 +378,27 @@ component FileRow inherits Rectangle {
         border-radius: 1.5px;
         background: Theme.accent;
     }
+    // En-tête de groupe : titre en gras et filet, sans survol ni sélection.
+    if root.data.header: Rectangle {
+        Text {
+            x: 14px;
+            y: 0px;
+            height: parent.height - 2px;
+            text: root.data.name;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            x: 10px;
+            y: parent.height - 3px;
+            width: parent.width - 20px;
+            height: 1px;
+            background: Theme.divider;
+        }
+    }
     Rectangle {
+        visible: !root.data.header;
         opacity: root.data.dimmed ? 0.55 : 1.0;
         if root.data.has-icon: Image {
             x: 14px;
@@ -1045,6 +1071,9 @@ component FolderPane inherits Rectangle {
     property <length> mq-x1;
     property <length> mq-y1;
     property <bool> drag-started;
+    // Le rectangle de sélection d'un appui hors du nom part du point d'appui (et non du bord
+    // gauche) : un simple clic avec un léger tremblement de la main ne l'active pas.
+    property <bool> mq-x-set;
 
     background: Theme.layer;
     border-top-left-radius: 8px;
@@ -1251,6 +1280,7 @@ component FolderPane inherits Rectangle {
                                 root.activated();
                                 root.drag-started = false;
                                 root.mq-x0 = 0px;
+                                root.mq-x-set = false;
                                 root.mq-y0 = i * Theme.row-height;
                                 root.marquee-active = false;
                             }
@@ -1264,9 +1294,15 @@ component FolderPane inherits Rectangle {
                             }
                             root.row-pointer(i, kind, ctrl, shift, on-name);
                         }
-                        drag-moved(cx, cy, on-name) => {
+                        drag-moved(cx, cy, px, py, on-name) => {
+                            // Les distances se mesurent depuis le point d'appui.
+                            if !root.mq-x-set {
+                                root.mq-x-set = true;
+                                root.mq-x0 = px;
+                                root.mq-y0 = py;
+                            }
                             if on-name {
-                                if !root.drag-started && abs(cy - root.mq-y0) > 6px {
+                                if !root.drag-started && (abs(cy - root.mq-y0) > 6px || abs(cx - root.mq-x0) > 6px) {
                                     root.drag-started = true;
                                     root.drag-out(i);
                                 }
@@ -1550,6 +1586,8 @@ export component MainWindow inherits Window {
     in property <[MenuItem]> ctx-items;
     in property <length> ctx-x;
     in property <length> ctx-y;
+    // Hauteur du menu (calculée par Rust) : le popup suit le contenu quand il change (sous-menu).
+    in property <length> ctx-height;
     in-out property <int> ctx-hot: -1;
     callback ctx-activated(id: int);
     // Flèches haut (-1) et bas (1) : Rust choisit l'entrée active suivante (hors filets et grisées).
@@ -1740,6 +1778,7 @@ export component MainWindow inherits Window {
         x: root.ctx-x;
         y: root.ctx-y;
         width: 288px;
+        height: root.ctx-height;
         close-policy: close-on-click-outside;
         Rectangle {
             background: Theme.popup;
@@ -1765,13 +1804,17 @@ export component MainWindow inherits Window {
                         return accept;
                     }
                     if (e.text == Key.Return || e.text == " ") && root.ctx-hot >= 0 {
-                        // L'action d'abord : fermer le popup détruit son contenu.
+                        // L'action d'abord : fermer le popup détruit son contenu. Une entrée de
+                        // sous-menu (« 7-Zip », « Retour ») garde le menu ouvert.
                         if root.ctx-hot < root.ctx-quick.length {
                             root.ctx-activated(root.ctx-quick[root.ctx-hot].id);
+                            ctx-popup.close();
                         } else {
                             root.ctx-activated(root.ctx-items[root.ctx-hot - root.ctx-quick.length].id);
+                            if !root.ctx-items[root.ctx-hot - root.ctx-quick.length].keep {
+                                ctx-popup.close();
+                            }
                         }
-                        ctx-popup.close();
                         return accept;
                     }
                     reject
@@ -1838,7 +1881,9 @@ export component MainWindow inherits Window {
                                 moved => { root.ctx-hot = root.ctx-quick.length + k; }
                                 clicked => {
                                     root.ctx-activated(it.id);
-                                    ctx-popup.close();
+                                    if !it.keep {
+                                        ctx-popup.close();
+                                    }
                                 }
                             }
                             HorizontalLayout {
@@ -1878,6 +1923,14 @@ export component MainWindow inherits Window {
                                     font-size: 11px;
                                     color: it.enabled ? Theme.text-secondary : Theme.text-disabled;
                                     horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                                if it.submenu: Text {
+                                    horizontal-stretch: 0;
+                                    text: "\u{E76C}";
+                                    font-family: Theme.icons;
+                                    font-size: 11px;
+                                    color: Theme.text-secondary;
                                     vertical-alignment: center;
                                 }
                             }

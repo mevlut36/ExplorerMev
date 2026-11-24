@@ -4,7 +4,9 @@
 //! est un `PopupWindow` Slint aux couleurs de l'application. Le menu natif de Windows, avec les
 //! extensions tierces (« Envoyer vers », « Ouvrir avec »…), reste accessible par « Afficher plus
 //! d'options », comme dans l'Explorateur de Windows 11. Les commandes de premier niveau de ces
-//! extensions (« Ouvrir avec Code », « Open Git Bash here »…) sont reprises dans le menu.
+//! extensions (« Ouvrir avec Code », « Open Git Bash here »…) sont reprises dans le menu ; le
+//! sous-menu de 7-Zip, s'il est installé, est un « tiroir » : un clic sur « 7-Zip » remplace le
+//! contenu du menu par ses commandes, avec une entrée « Retour ».
 
 use fx_win::icons::IconImage;
 
@@ -28,7 +30,8 @@ pub enum Action {
     Refresh,
     ToggleView,
     SelectAll,
-    FolderSize,
+    /// Retour du sous-menu d'une extension (7-Zip) au menu principal.
+    Back,
     /// Menu natif de Windows (extensions tierces comprises).
     More,
 }
@@ -52,7 +55,7 @@ impl Action {
         Action::Refresh,
         Action::ToggleView,
         Action::SelectAll,
-        Action::FolderSize,
+        Action::Back,
         Action::More,
     ];
 
@@ -78,6 +81,8 @@ pub struct ShellItem {
     pub icon: Option<IconImage>,
     /// Identifiant de la commande (verbe du Shell ou de paquet).
     pub verb: String,
+    /// Commandes du sous-menu (7-Zip) : l'entrée ouvre alors ce sous-menu au lieu de s'exécuter.
+    pub children: Vec<ShellItem>,
 }
 
 /// Ce que le menu doit savoir de la situation.
@@ -89,8 +94,6 @@ pub struct Context {
     pub background: bool,
     /// Nombre d'éléments sélectionnés.
     pub count: usize,
-    /// Au moins un dossier parmi la sélection.
-    pub has_dir: bool,
     /// Un seul élément, et c'est un dossier.
     pub single_dir: bool,
     pub can_paste: bool,
@@ -99,6 +102,8 @@ pub struct Context {
     pub pinned: Option<bool>,
     /// Affichage en icônes (sinon en détails).
     pub icons_view: bool,
+    /// Numéro de l'entrée d'extension dont le sous-menu est ouvert (7-Zip).
+    pub submenu: Option<u32>,
 }
 
 /// Entrée du menu : une action de l'application, une entrée d'extension du Shell, ou (ni l'une ni
@@ -117,6 +122,10 @@ pub struct Item {
     pub enabled: bool,
     /// Bouton d'icône de la rangée du haut (sans libellé).
     pub quick: bool,
+    /// Ouvre un sous-menu (chevron à droite).
+    pub submenu: bool,
+    /// Le menu reste affiché après le clic (changement de contenu plutôt qu'une commande).
+    pub keep: bool,
 }
 
 impl Item {
@@ -130,6 +139,8 @@ impl Item {
             hint,
             enabled: true,
             quick: false,
+            submenu: false,
+            keep: false,
         }
     }
 
@@ -153,6 +164,8 @@ impl Item {
             hint: "",
             enabled: true,
             quick: false,
+            submenu: !s.children.is_empty(),
+            keep: !s.children.is_empty(),
         }
     }
 
@@ -171,6 +184,8 @@ impl Item {
             hint: "",
             enabled: false,
             quick: false,
+            submenu: false,
+            keep: false,
         }
     }
 
@@ -226,10 +241,26 @@ pub fn place(cursor: (f32, f32), menu: (f32, f32), window: (f32, f32)) -> (f32, 
     (x, y)
 }
 
+/// Position du coin haut-gauche d'un menu qui doit rester à `corner` : ramené dans la fenêtre s'il
+/// déborde (sous-menu qui s'ouvre au même endroit que le menu principal).
+pub fn place_at(corner: (f32, f32), menu: (f32, f32), window: (f32, f32)) -> (f32, f32) {
+    const MARGIN: f32 = 6.0;
+    let clamp = |v: f32, size: f32, limit: f32| v.clamp(MARGIN, (limit - size - MARGIN).max(MARGIN));
+    (clamp(corner.0, menu.0, window.0), clamp(corner.1, menu.1, window.1))
+}
+
 /// Construit le menu. Les entrées « rapides » viennent en premier ; les séparateurs ne sont jamais
 /// en tête, en queue ni doublés.
 pub fn build(c: &Context) -> Vec<Item> {
     use Action::*;
+    // Sous-menu ouvert : « Retour », puis ses commandes.
+    if let Some(group) = c.submenu.and_then(|i| c.shell.iter().find(|s| s.index == i)) {
+        let mut back = Item::new(Back, "Retour", "\u{E72B}", "");
+        back.keep = true;
+        let mut out = vec![back, Item::separator()];
+        out.extend(group.children.iter().map(Item::from_shell));
+        return out;
+    }
     let mut out: Vec<Item> = Vec::new();
     if c.background {
         out.push(Item::new(NewFolder, "Nouveau dossier", "\u{E8F4}", "Ctrl+Maj+N"));
@@ -266,9 +297,6 @@ pub fn build(c: &Context) -> Vec<Item> {
         }
         out.push(Item::separator());
         out.push(Item::new(CopyPath, "Copier le chemin d'accès", "\u{E71B}", "Ctrl+Maj+C"));
-        if c.has_dir {
-            out.push(Item::new(FolderSize, "Calculer la taille", "\u{E8EF}", "Ctrl+Maj+S"));
-        }
     }
     match c.pinned {
         Some(false) => out.push(Item::new(Pin, "Ajouter aux favoris", "\u{E734}", "Ctrl+D")),
@@ -354,7 +382,6 @@ mod tests {
     fn single_folder_menu() {
         let m = build(&Context {
             count: 1,
-            has_dir: true,
             single_dir: true,
             pinned: Some(false),
             ..Default::default()
@@ -367,7 +394,6 @@ mod tests {
             Action::Delete,
             Action::Open,
             Action::OpenNewTab,
-            Action::FolderSize,
             Action::Pin,
             Action::Properties,
             Action::More,
@@ -392,7 +418,7 @@ mod tests {
         assert!(m.iter().find(|i| i.action == Some(Action::Rename)).is_some_and(|i| !i.enabled));
         let a = actions(&m);
         assert!(!a.contains(&Action::Pin) && !a.contains(&Action::Unpin));
-        assert!(!a.contains(&Action::OpenNewTab) && !a.contains(&Action::FolderSize));
+        assert!(!a.contains(&Action::OpenNewTab));
     }
 
     #[test]
@@ -422,7 +448,46 @@ mod tests {
             label: label.into(),
             icon: None,
             verb: verb.into(),
+            children: Vec::new(),
         }
+    }
+
+    fn sevenzip() -> ShellItem {
+        ShellItem {
+            children: vec![shell(5, "Extraire Ici", "x"), shell(6, "Ajouter à \"a.zip\"", "z")],
+            ..shell(4, "7-Zip", "7zip")
+        }
+    }
+
+    #[test]
+    fn sevenzip_is_a_drawer_that_stays_open_and_comes_back() {
+        let base = Context {
+            count: 1,
+            shell: vec![shell(0, "Ouvrir avec Code", "OpenWithCode"), sevenzip()],
+            ..Default::default()
+        };
+        // Menu principal : une seule entrée « 7-Zip », avec chevron, qui garde le menu ouvert.
+        let m = build(&base);
+        let z = m.iter().find(|i| i.label == "7-Zip").expect("entrée 7-Zip");
+        assert!(z.submenu && z.keep && z.shell == Some(4));
+        assert!(m.iter().find(|i| i.label == "Ouvrir avec Code").is_some_and(|i| !i.submenu && !i.keep));
+        assert!(!m.iter().any(|i| i.label == "Extraire Ici"), "les commandes sont dans le tiroir");
+        // Tiroir ouvert : « Retour » (qui garde le menu ouvert), un filet, puis les commandes.
+        let m = build(&Context {
+            submenu: Some(4),
+            ..base.clone()
+        });
+        let labels: Vec<&str> = m.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["Retour", "", "Extraire Ici", "Ajouter à \"a.zip\""]);
+        assert_eq!(m[0].action, Some(Action::Back));
+        assert!(m[0].keep && !m[0].submenu);
+        assert!(m[2..].iter().all(|i| !i.keep && i.shell.is_some()));
+        // Un tiroir inconnu (menu rebâti sans lui) retombe sur le menu principal.
+        let m = build(&Context {
+            submenu: Some(99),
+            ..base
+        });
+        assert!(m.iter().any(|i| i.action == Some(Action::Open)));
     }
 
     #[test]
@@ -430,7 +495,6 @@ mod tests {
         let m = build(&Context {
             count: 1,
             single_dir: true,
-            has_dir: true,
             pinned: Some(false),
             shell: vec![shell(0, "Ouvrir avec Code", "OpenWithCode"), shell(3, "Open Git Bash here", "git_shell")],
             ..Default::default()
@@ -481,7 +545,6 @@ mod tests {
             Context {
                 count: 1,
                 single_dir: true,
-                has_dir: true,
                 pinned: Some(true),
                 ..Default::default()
             },
@@ -526,6 +589,15 @@ mod tests {
         assert_eq!(next_hot(&[false, false], 0, 1), -1);
         assert_eq!(next_hot(&[], -1, 1), -1);
         assert_eq!(next_hot(&[true], 0, 1), 0);
+    }
+
+    #[test]
+    fn drawer_keeps_the_corner_of_the_main_menu_unless_it_overflows() {
+        let win = (1200.0, 800.0);
+        assert_eq!(place_at((500.0, 250.0), (288.0, 250.0), win), (500.0, 250.0));
+        // Plus haut que l'espace restant sous le coin : remonté.
+        assert_eq!(place_at((500.0, 700.0), (288.0, 250.0), win), (500.0, 800.0 - 250.0 - 6.0));
+        assert_eq!(place_at((1190.0, 10.0), (288.0, 250.0), win).0, 1200.0 - 288.0 - 6.0);
     }
 
     #[test]

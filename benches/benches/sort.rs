@@ -70,6 +70,7 @@ fn sort(c: &mut Criterion) {
             let spec = SortSpec {
                 column,
                 descending: false,
+                ..Default::default()
             };
             g.bench_with_input(BenchmarkId::new(label, n), &folder, |b, f| {
                 b.iter(|| black_box(sorted_order_with_keys(f, spec, &keys, &collator)))

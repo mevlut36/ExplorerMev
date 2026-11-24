@@ -773,6 +773,7 @@ mod tests {
         let spec = SortSpec {
             column: SortColumn::Size,
             descending: true,
+            ..Default::default()
         };
         l.compute_view(folder.clone(), keys, spec, Filter::new("a"), 1, 3, move |r| {
             let _ = tx.send(r);

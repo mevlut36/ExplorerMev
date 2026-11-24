@@ -90,7 +90,7 @@ target\release\explorermev.exe --help
 | Ctrl+F, Ctrl+E | Filtre du dossier courant (Échap pour l'effacer) |
 | Ctrl+H | Afficher ou masquer les éléments cachés |
 | Échap (pendant un chargement) | Abandonner le chargement (partage réseau qui ne répond pas) |
-| Clic sur un en-tête | Tri (un second clic inverse le sens) |
+| Clic sur un en-tête | Tri (un second clic inverse le sens ; la date et la taille commencent par le plus récent et le plus lourd) |
 | Ctrl+T, Ctrl+W, Ctrl+Maj+T | Nouvel onglet, fermer l'onglet, rouvrir le dernier fermé |
 | Ctrl+Tab, Ctrl+Maj+Tab | Onglet suivant, précédent |
 | F6 | Double volet (Tab passe d'un volet à l'autre) |
@@ -103,7 +103,7 @@ target\release\explorermev.exe --help
 | Boutons latéraux de la souris (4 et 5) | Dossier précédent / suivant |
 | Barre d'outils | Nouveau dossier ou fichier, couper, copier, coller, renommer, supprimer, propriétés |
 | Bouton Apparence | Mode clair, sombre ou système ; huit couleurs d'accent ; fond teinté |
-| Ctrl+Maj+S | Recalculer la taille des dossiers sélectionnés (en arrière-plan) ; les tailles s'affichent d'elles-mêmes, voir ci-dessous |
+| Ctrl+Maj+S | Recalculer la taille des dossiers sélectionnés (en arrière-plan, aussi dans la palette) ; les tailles s'affichent d'elles-mêmes, voir ci-dessous |
 | Ctrl+D | Ajouter aux favoris (volet de navigation) |
 | Ctrl+Maj+C | Copier le chemin d'accès |
 | Ctrl+Maj+` | Ouvrir le dossier dans le terminal |
@@ -124,14 +124,31 @@ gros dossiers montrent une valeur provisoire « … 1,2 Go » qui grossit) ; le 
 qu'on change de dossier. Seuls les **disques locaux** sont concernés : jamais un partage réseau, WSL,
 un lecteur optique ni un dossier OneDrive (fichiers en ligne seulement), et les jonctions et liens ne
 sont pas suivis. `folder_sizes = "manual"` dans `config.toml` le désactive : les tailles ne sont alors
-calculées qu'à la demande (Ctrl+Maj+S ou « Calculer la taille » du menu contextuel).
+calculées qu'à la demande (Ctrl+Maj+S ou la palette de commandes). Triée par taille, la liste classe
+aussi les dossiers selon leur taille calculée (ils restent avant les fichiers) et se réordonne au fur
+et à mesure que les tailles arrivent.
 
 **Menu contextuel** : en plus des commandes de l'application, il reprend les commandes de premier
 niveau des extensions installées : celles des paquets de Windows 11 (« Ouvrir avec Code », « Ouvrir
 dans le Terminal », PowerRename…, lues dans le manifeste de chaque paquet) et celles du menu classique
 (Git Bash, Visual Studio, TreeSize…), avec leurs icônes, au plus huit. Elles sont interrogées sur un
 thread à part : une extension lente ou bloquée ne gèle jamais le menu, qui s'affiche sans elles
-après 350 ms au plus. Les sous-menus et les autres commandes restent dans « Afficher plus d'options ».
+après 350 ms au plus. Les autres commandes restent dans « Afficher plus d'options ». Exceptions :
+- **7-Zip**, s'il est installé : une entrée « 7-Zip » (avec l'icône du programme) ouvre ses commandes
+  (Ajouter à l'archive, Extraire ici, Ajouter à « nom.zip »…) à la place du menu, avec une entrée
+  « Retour » ; les commandes s'exécutent comme depuis le menu de Windows.
+- « Modifier dans le Bloc-notes » n'est pas proposé pour les fichiers PDF.
+
+**Raccourcis (.lnk)** : un raccourci vers un dossier s'ouvre dans la fenêtre courante, comme dans
+l'Explorateur (sans ouvrir une nouvelle fenêtre) ; les autres raccourcis s'ouvrent normalement.
+
+**Téléchargements** : ce dossier a son propre tri, mémorisé à part : par date de modification, le plus
+récent d'abord, dossiers et fichiers mêlés et regroupés comme dans l'Explorateur de Windows
+(« Aujourd'hui », « Hier », « Plus tôt cette semaine », « La semaine dernière », « Plus tôt ce
+mois-ci », « Le mois dernier », « Plus tôt cette année », « Il y a longtemps » ; la semaine commence le
+lundi). Un clic sur un autre en-tête (Nom, Taille, Type) supprime les groupes ; un clic droit sur un
+titre de groupe ouvre le menu du dossier. Les autres dossiers ne sont pas groupés. Le regroupement
+n'existe qu'en vue détails.
 
 **Page d'accueil** : sans dossier en argument, ExplorerMev s'ouvre sur l'accueil (aussi : volet de
 gauche, Alt+Origine, palette) : cartes d'**accès rapide** (dossiers connus, lecteurs, distributions
