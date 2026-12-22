@@ -28,8 +28,8 @@ plus léger que l'Explorateur Windows.
 
 ## Installation
 
-ExplorerMev n'a pas encore de version publiée : les livrables se produisent avec
-`packaging\package.ps1` (voir [Distribution](#distribution)).
+L'archive portable est publiée dans les [Releases](https://github.com/mevlut36/ExplorerMev/releases). Le paquet
+MSIX se produit avec `packaging\package.ps1` (voir [Distribution](#distribution)).
 
 **Archive portable** (recommandée, aucun certificat requis) : décompresser
 `ExplorerMev_<version>_x64_portable.zip` où l'on veut ; `explorermev.exe` est le seul fichier. Aucune
@@ -42,7 +42,7 @@ puis installer :
 
 ```powershell
 Import-Certificate -FilePath .\ExplorerMev.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople
-Add-AppxPackage .\ExplorerMev_0.1.0_x64.msix
+Add-AppxPackage .\ExplorerMev_0.2.0_x64.msix
 ```
 
 Pour **mettre à jour** un paquet installé, produire le nouveau avec `packaging\package.ps1` (son
