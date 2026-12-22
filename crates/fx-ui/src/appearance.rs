@@ -80,9 +80,7 @@ pub fn load(dir: Option<&Path>) -> Appearance {
 
 pub fn save(dir: Option<&Path>, a: &Appearance) {
     let Some(dir) = dir else { return };
-    let r =
-        std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join("apparence.txt"), a.to_text()));
-    if let Err(e) = r {
+    if let Err(e) = crate::store::write(&dir.join("apparence.txt"), &a.to_text()) {
         tracing::warn!("apparence non enregistrée : {e}");
     }
 }

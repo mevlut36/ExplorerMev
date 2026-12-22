@@ -97,7 +97,8 @@ pub fn parse_manifest(xml: &str) -> Vec<VerbReg> {
     out
 }
 
-const REPOSITORY: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+const REPOSITORY: &str =
+    r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
 
 /// Emplacements possibles du manifeste d'un paquet de l'utilisateur : (nom complet du paquet,
 /// dossier racine inscrit dans le registre). Ce dossier peut être périmé (VS Code après une
@@ -256,9 +257,19 @@ mod tests {
     #[test]
     fn item_types_follow_the_selection() {
         assert_eq!(item_types(true, &[]), [r"Directory\Background"]);
-        assert_eq!(item_types(false, &[(true, "src".into())]), ["Directory", "Folder"]);
         assert_eq!(
-            item_types(false, &[(false, "a.TXT".into()), (false, "b.txt".into()), (false, "Makefile".into())]),
+            item_types(false, &[(true, "src".into())]),
+            ["Directory", "Folder"]
+        );
+        assert_eq!(
+            item_types(
+                false,
+                &[
+                    (false, "a.TXT".into()),
+                    (false, "b.txt".into()),
+                    (false, "Makefile".into())
+                ]
+            ),
             ["*", ".TXT"],
             "extension dédoublée sans tenir compte de la casse, fichier sans extension : `*` seul"
         );
@@ -268,7 +279,11 @@ mod tests {
     fn matching_ignores_case_and_duplicates() {
         let v = parse_manifest(VSCODE);
         let m = matching(&v, &[r"directory\background".into(), "*".into()]);
-        assert_eq!(m.len(), 1, "même commande (clsid + id) pour deux types : une seule fois");
+        assert_eq!(
+            m.len(),
+            1,
+            "même commande (clsid + id) pour deux types : une seule fois"
+        );
         assert!(matching(&v, &[".png".into()]).is_empty());
     }
 

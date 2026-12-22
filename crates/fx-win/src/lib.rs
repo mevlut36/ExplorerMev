@@ -18,8 +18,8 @@ mod handle;
 pub mod hotkey;
 pub mod icons;
 pub mod listing;
-pub mod modern_verbs;
 pub mod locale;
+pub mod modern_verbs;
 pub mod path;
 mod pidl;
 pub mod pipe;
@@ -33,5 +33,6 @@ pub mod usn;
 pub mod watcher;
 pub mod win_e;
 pub mod wsl;
+pub mod zone;
 
 pub use windows::core::Error as WinError;

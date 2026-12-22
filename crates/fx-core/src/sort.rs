@@ -161,7 +161,12 @@ pub fn sorted_order_with_keys(
 /// d'abord »). La taille d'un dossier n'est pas dans `Folder` : elle est calculée à part, par
 /// `size_of` (0 tant qu'elle n'est pas connue). Tri stable : à taille égale, l'ordre existant
 /// (par nom) est conservé. Sans effet pour un tri mêlé ou une autre colonne que la taille.
-pub fn reorder_dirs_by_size(folder: &Folder, order: &mut [u32], spec: SortSpec, size_of: impl Fn(u32) -> u64) {
+pub fn reorder_dirs_by_size(
+    folder: &Folder,
+    order: &mut [u32],
+    spec: SortSpec,
+    size_of: impl Fn(u32) -> u64,
+) {
     if spec.column != SortColumn::Size || spec.mixed {
         return;
     }
@@ -305,10 +310,16 @@ mod tests {
         let shown = |order: &[u32]| order.iter().map(|&i| f.display_name(i)).collect::<Vec<_>>();
         let mut order = sorted_order(&f, spec(true), &PortableCollator);
         reorder_dirs_by_size(&f, &mut order, spec(true), sizes);
-        assert_eq!(shown(&order), ["Dossier B", "dossier a", "b10.txt", "b2.png", "a2.txt"]);
+        assert_eq!(
+            shown(&order),
+            ["Dossier B", "dossier a", "b10.txt", "b2.png", "a2.txt"]
+        );
         let mut order = sorted_order(&f, spec(false), &PortableCollator);
         reorder_dirs_by_size(&f, &mut order, spec(false), sizes);
-        assert_eq!(shown(&order), ["dossier a", "Dossier B", "a2.txt", "b2.png", "b10.txt"]);
+        assert_eq!(
+            shown(&order),
+            ["dossier a", "Dossier B", "a2.txt", "b2.png", "b10.txt"]
+        );
         // Une autre colonne : l'ordre reste celui du tri.
         let by_name = SortSpec::default();
         let mut order = sorted_order(&f, by_name, &PortableCollator);
@@ -377,7 +388,12 @@ mod tests {
             ..SortSpec::default()
         };
         assert!(mixed.clicked(SortColumn::Size).clicked(SortColumn::Size).mixed);
-        assert!(!mixed.clicked(SortColumn::Size).clicked(SortColumn::Size).descending);
+        assert!(
+            !mixed
+                .clicked(SortColumn::Size)
+                .clicked(SortColumn::Size)
+                .descending
+        );
     }
 
     #[test]

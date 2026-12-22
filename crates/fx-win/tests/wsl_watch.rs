@@ -26,7 +26,9 @@ fn watching_a_wsl_share_never_reports_the_folder_as_gone() {
     }
     let got = batches.lock().map(|b| b.clone()).unwrap_or_default();
     assert!(
-        !got.iter().flatten().any(|c| matches!(c, fx_win::watcher::DirChange::Gone)),
+        !got.iter()
+            .flatten()
+            .any(|c| matches!(c, fx_win::watcher::DirChange::Gone)),
         "{got:?}"
     );
 }

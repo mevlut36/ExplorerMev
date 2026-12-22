@@ -15,16 +15,16 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 use fx_win::listing::{file_ref, stat_entry};
 use fx_win::watcher::{DirChange, Watcher, watch_tree};
 
-use crate::mft_proto::{Frame, Rec, read_frame};
+use crate::mft_proto::{FILE_DELETE, Frame, Rec, read_frame};
 use crate::search::{IndexMeta, Query, ROOT_REC, VolumeIndex, record_of, search};
-use crate::search_walk::{WalkProgress, build, record_of_path};
+use crate::search_walk::{WalkProgress, add_subtree, build, record_of_path};
 
 /// Un cache plus ancien est rafraîchi par une reconstruction en arrière-plan (les
 /// changements faits pendant que l'application était fermée n'y sont pas).
@@ -35,6 +35,9 @@ pub const UNLOAD_AFTER: Duration = Duration::from_secs(300);
 /// Au-delà, les changements notés pendant que l'index est libéré sont abandonnés et l'index
 /// sera reconstruit.
 const MAX_PENDING: usize = 200_000;
+/// Reconstructions de suite quand des changements ont été perdus pendant la précédente. Au-delà,
+/// l'index est gardé tel quel : un disque très actif ferait tout relire sans fin.
+const MAX_REBUILDS: u8 = 3;
 /// Résultats renvoyés à l'interface.
 pub const RESULT_LIMIT: usize = 1000;
 
@@ -89,6 +92,8 @@ pub struct Engine {
     tx: Sender<Cmd>,
     latest: Arc<AtomicU64>,
     letters: Vec<char>,
+    /// Un assistant élevé est lancé (ou en cours de lancement).
+    mft_running: Arc<AtomicBool>,
     _watchers: Vec<Watcher>,
 }
 
@@ -127,14 +132,19 @@ impl Engine {
             tx,
             latest,
             letters,
+            mft_running: Arc::default(),
             _watchers: watchers,
         }
     }
 
     /// Lance l'assistant d'indexation **élevé** (`exe --index-helper`, invite UAC) : la MFT
     /// remplace le parcours des dossiers et le journal USN, la surveillance. À n'appeler
-    /// qu'à la demande de l'utilisateur.
+    /// qu'à la demande de l'utilisateur. Sans effet si un assistant tourne déjà.
     pub fn start_mft(&self, exe: PathBuf) {
+        if self.mft_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let running = self.mft_running.clone();
         let tx = self.tx.clone();
         let letters: String = self.letters.iter().collect();
         let spawned = std::thread::Builder::new().name("fx-mft".into()).spawn(move || {
@@ -142,9 +152,11 @@ impl Engine {
                 Ok(()) => "assistant d'indexation arrêté".to_string(),
                 Err(e) => e,
             };
+            running.store(false, Ordering::SeqCst);
             let _ = tx.send(Cmd::MftEnded(reason));
         });
         if let Err(e) = spawned {
+            self.mft_running.store(false, Ordering::SeqCst);
             tracing::error!("assistant d'indexation non démarré : {e}");
         }
     }
@@ -183,6 +195,8 @@ struct Vol {
     stale: bool,
     /// Modifié depuis la dernière écriture du cache.
     dirty: bool,
+    /// Reconstructions de suite dues à des changements perdus.
+    rebuilds: u8,
     /// Libéré de la mémoire (relu depuis le cache à la prochaine recherche).
     unloaded: bool,
     /// Tenu à jour par le journal USN (assistant élevé) plutôt que par la surveillance.
@@ -191,6 +205,30 @@ struct Vol {
     mft_build: Option<VolumeIndex>,
     /// Enregistrements du journal reçus pendant que l'index est libéré.
     mft_pending: Vec<Rec>,
+}
+
+impl Vol {
+    /// L'index n'est plus celui du cache. Un témoin l'indique sur le disque : si le programme
+    /// s'arrête avant la prochaine écriture, le cache ne passera pas pour frais.
+    fn set_dirty(&mut self, cache_dir: &Path) {
+        if !std::mem::replace(&mut self.dirty, true)
+            && let Err(e) = std::fs::write(dirty_path(cache_dir, self.letter), b"")
+        {
+            tracing::debug!("témoin du cache {}: non écrit : {e}", self.letter);
+        }
+    }
+}
+
+/// Reconstruit l'index du volume `i` en arrière-plan. S'il est libéré, ce sera à la relecture.
+fn rebuild(vols: &mut [Vol], i: usize, tx: &Sender<Cmd>) {
+    let Some(v) = vols.get_mut(i) else { return };
+    if v.unloaded || v.building {
+        // La construction en cours a commencé avant les changements perdus : elle sera refaite.
+        v.stale = true;
+    } else {
+        v.building = true;
+        spawn_builds(vec![(i, v.letter)], tx.clone());
+    }
 }
 
 /// Crée le tube, lance l'assistant élevé, vérifie que c'est bien lui qui se connecte, puis
@@ -220,7 +258,6 @@ fn mft_session(exe: &Path, letters: &str, tx: &Sender<Cmd>) -> Result<(), String
 
 /// Applique un enregistrement de la MFT ou du journal USN.
 fn apply_mft(ix: &mut VolumeIndex, r: &Rec) {
-    const FILE_DELETE: u32 = 0x0000_0200;
     const RENAME_OLD_NAME: u32 = 0x0000_1000;
     const RENAME_NEW_NAME: u32 = 0x0000_2000;
     let Some(rec) = record_of(r.frn) else { return };
@@ -228,10 +265,13 @@ fn apply_mft(ix: &mut VolumeIndex, r: &Rec) {
     if rec < 24 {
         return;
     }
-    let Some(parent) = record_of(r.parent) else { return };
+    // Une suppression arrive sans nom ni parent (voir l'assistant).
     if r.reason & FILE_DELETE != 0 {
         ix.remove(rec);
-    } else if r.reason & RENAME_OLD_NAME != 0 && r.reason & RENAME_NEW_NAME == 0 {
+        return;
+    }
+    let Some(parent) = record_of(r.parent) else { return };
+    if r.reason & RENAME_OLD_NAME != 0 && r.reason & RENAME_NEW_NAME == 0 {
         // Ancien nom : le nouveau suit dans un autre enregistrement.
     } else {
         ix.upsert(
@@ -245,6 +285,11 @@ fn apply_mft(ix: &mut VolumeIndex, r: &Rec) {
 
 fn cache_path(dir: &Path, letter: char) -> PathBuf {
     dir.join(format!("{letter}.idx"))
+}
+
+/// Témoin : l'index a changé depuis l'écriture du cache.
+fn dirty_path(dir: &Path, letter: char) -> PathBuf {
+    dir.join(format!("{letter}.dirty"))
 }
 
 fn load_cache(dir: &Path, letter: char, serial: u32) -> Option<(VolumeIndex, SystemTime)> {
@@ -271,6 +316,9 @@ fn save_cache(dir: &Path, ix: &mut VolumeIndex) {
         drop(f);
         std::fs::rename(&tmp, &path)
     });
+    if r.is_ok() {
+        let _ = std::fs::remove_file(dirty_path(dir, ix.letter()));
+    }
     if let Err(e) = r {
         tracing::warn!("cache de l'index {}: non écrit : {e}", ix.letter());
         let _ = std::fs::remove_file(&tmp);
@@ -322,7 +370,8 @@ fn run(
         let cached = load_cache(&cache_dir, letter, serial);
         let fresh = cached
             .as_ref()
-            .is_some_and(|(_, m)| m.elapsed().map(|a| a < CACHE_MAX_AGE).unwrap_or(false));
+            .is_some_and(|(_, m)| m.elapsed().map(|a| a < CACHE_MAX_AGE).unwrap_or(false))
+            && !dirty_path(&cache_dir, letter).exists();
         if let Some((ix, _)) = &cached {
             tracing::info!(volume = %letter, elements = ix.len(), ms = t.elapsed().as_secs_f64() * 1000.0, "index relu depuis le cache");
         }
@@ -335,6 +384,7 @@ fn run(
             pending: Vec::new(),
             stale: false,
             dirty: false,
+            rebuilds: 0,
             unloaded: false,
             mft: false,
             mft_build: None,
@@ -354,16 +404,15 @@ fn run(
     let mut next: Option<Cmd> = None;
     let mut last_query = Instant::now();
     loop {
+        // À chaque tour, et pas seulement sans message : le disque change presque en permanence.
+        if last_query.elapsed() >= UNLOAD_AFTER {
+            unload(&mut vols, &cache_dir);
+        }
         let cmd = match next.take() {
             Some(c) => c,
             None => match rx.recv_timeout(Duration::from_secs(15)) {
                 Ok(c) => c,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if last_query.elapsed() >= UNLOAD_AFTER {
-                        unload(&mut vols, &cache_dir);
-                    }
-                    continue;
-                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             },
         };
@@ -448,11 +497,17 @@ fn reload(vols: &mut [Vol], cache_dir: &Path, tx: &Sender<Cmd>) {
         v.unloaded = false;
         match load_cache(cache_dir, v.letter, v.serial) {
             Some((mut ix, _)) if !v.stale => {
-                for r in std::mem::take(&mut v.mft_pending) {
+                let records = std::mem::take(&mut v.mft_pending);
+                if !records.is_empty() {
+                    v.set_dirty(cache_dir);
+                }
+                for r in records {
                     apply_mft(&mut ix, &r);
                 }
                 let pending = std::mem::take(&mut v.pending);
-                v.dirty = !pending.is_empty();
+                if !pending.is_empty() {
+                    v.set_dirty(cache_dir);
+                }
                 let overflow = apply(&mut ix, &v.root, v.serial, pending);
                 v.index = Some(ix);
                 if overflow {
@@ -461,6 +516,9 @@ fn reload(vols: &mut [Vol], cache_dir: &Path, tx: &Sender<Cmd>) {
                 }
             }
             _ => {
+                // La surveillance reprend : l'index reconstruit ne vient plus de la MFT.
+                v.mft = false;
+                v.mft_pending.clear();
                 v.pending.clear();
                 v.stale = false;
                 v.building = true;
@@ -560,7 +618,7 @@ fn handle(cmd: Cmd, vols: &mut [Vol], cache_dir: &Path, tx: &Sender<Cmd>, on_eve
                 Some(ix) => apply(ix, &v.root, v.serial, changes),
                 None => false,
             };
-            v.dirty = true;
+            v.set_dirty(cache_dir);
             if overflow {
                 tracing::info!(volume = %v.letter, "trop de changements : reconstruction de l'index");
                 v.building = true;
@@ -571,36 +629,56 @@ fn handle(cmd: Cmd, vols: &mut [Vol], cache_dir: &Path, tx: &Sender<Cmd>, on_eve
         Cmd::Built { vol, result, secs } => {
             let Some(v) = vols.get_mut(vol) else { return };
             v.building = false;
-            if v.mft || v.mft_build.is_some() {
+            if v.mft {
                 return; // l'index de la MFT est plus complet et déjà à jour
             }
+            let mut again = false;
             match result {
                 Ok(mut ix) => {
                     tracing::info!(volume = %v.letter, elements = ix.len(), secs, "index construit");
                     let pending = std::mem::take(&mut v.pending);
-                    v.stale = false;
-                    apply(&mut ix, &v.root, v.serial, pending);
+                    // Des changements survenus pendant la construction ont été perdus : l'index
+                    // sert en attendant, mais il faut recommencer.
+                    let lost = std::mem::take(&mut v.stale);
+                    let overflow = apply(&mut ix, &v.root, v.serial, pending);
+                    again = (lost || overflow) && v.rebuilds < MAX_REBUILDS;
+                    v.rebuilds = if again { v.rebuilds + 1 } else { 0 };
                     save_cache(cache_dir, &mut ix);
                     v.index = Some(ix);
                     v.dirty = false;
                 }
                 Err(e) => tracing::warn!("index {}: {e}", v.letter),
             }
+            if again {
+                tracing::info!("changements perdus pendant la construction : nouvelle construction");
+                rebuild(vols, vol, tx);
+            }
             on_event(EngineEvent::Status(status(vols)));
         }
-        Cmd::Mft(frame) => handle_mft(frame, vols, cache_dir, on_event),
+        Cmd::Mft(frame) => handle_mft(frame, vols, cache_dir, tx, on_event),
         Cmd::MftEnded(reason) => {
             tracing::info!("{reason}");
-            for v in vols.iter_mut() {
-                v.mft = false;
+            for i in 0..vols.len() {
+                let v = &mut vols[i];
                 v.mft_build = None;
+                if std::mem::take(&mut v.mft) {
+                    // Les changements faits entre la dernière lecture du journal et la reprise de
+                    // la surveillance sont perdus.
+                    rebuild(vols, i, tx);
+                }
             }
             on_event(EngineEvent::Status(format!("{} · {reason}", status(vols))));
         }
     }
 }
 
-fn handle_mft(frame: Frame, vols: &mut [Vol], cache_dir: &Path, on_event: &dyn Fn(EngineEvent)) {
+fn handle_mft(
+    frame: Frame,
+    vols: &mut [Vol],
+    cache_dir: &Path,
+    tx: &Sender<Cmd>,
+    on_event: &dyn Fn(EngineEvent),
+) {
     let letter = match &frame {
         Frame::Begin { letter, .. }
         | Frame::Records { letter, .. }
@@ -608,9 +686,10 @@ fn handle_mft(frame: Frame, vols: &mut [Vol], cache_dir: &Path, on_event: &dyn F
         | Frame::Changes { letter, .. }
         | Frame::Error { letter, .. } => *letter,
     };
-    let Some(v) = vols.iter_mut().find(|v| v.letter == letter) else {
+    let Some(at) = vols.iter().position(|v| v.letter == letter) else {
         return;
     };
+    let v = &mut vols[at];
     match frame {
         Frame::Begin {
             serial,
@@ -649,6 +728,7 @@ fn handle_mft(frame: Frame, vols: &mut [Vol], cache_dir: &Path, on_event: &dyn F
             v.mft = true;
             v.dirty = false;
             v.pending.clear();
+            v.mft_pending.clear();
             v.stale = false;
             on_event(EngineEvent::Status(status(vols)));
         }
@@ -665,7 +745,7 @@ fn handle_mft(frame: Frame, vols: &mut [Vol], cache_dir: &Path, on_event: &dyn F
                     }
                     ix.meta.next_usn = next_usn;
                     ix.maybe_compact();
-                    v.dirty = true;
+                    v.set_dirty(cache_dir);
                 }
                 None if v.mft_pending.len() + records.len() <= MAX_PENDING => v.mft_pending.extend(records),
                 None => {
@@ -680,6 +760,11 @@ fn handle_mft(frame: Frame, vols: &mut [Vol], cache_dir: &Path, on_event: &dyn F
         Frame::Error { message, .. } => {
             tracing::warn!(volume = %letter, "MFT illisible : {message}");
             v.mft_build = None;
+            if std::mem::take(&mut v.mft) {
+                // Journal devenu illisible : l'assistant ne suit plus ce volume.
+                v.mft_pending.clear();
+                rebuild(vols, at, tx);
+            }
             on_event(EngineEvent::Status(format!(
                 "{} · {letter}: MFT illisible ({message})",
                 status(vols)
@@ -688,23 +773,71 @@ fn handle_mft(frame: Frame, vols: &mut [Vol], cache_dir: &Path, on_event: &dyn F
     }
 }
 
+/// Suit les renommages de dossiers survenus **plus tard** dans le lot : « `a\\x` créé, puis `a`
+/// renommé en `b` » doit être lu `b\\x`, seul chemin qui existe encore.
+fn follow_renames(changes: &mut [DirChange]) {
+    /// Événements antérieurs réécrits pour un renommage (borne le travail sur un énorme lot).
+    const WINDOW: usize = 5000;
+    let mut old: Option<Vec<u16>> = None;
+    for i in 0..changes.len() {
+        let (from, to) = match &changes[i] {
+            DirChange::RenamedFrom(rel) => {
+                old = Some(rel.clone());
+                continue;
+            }
+            DirChange::RenamedTo(rel) => match old.take() {
+                Some(from) => (from, rel.clone()),
+                None => continue,
+            },
+            _ => continue,
+        };
+        let first = i.saturating_sub(WINDOW);
+        for ch in &mut changes[first..i] {
+            let (DirChange::Added(rel)
+            | DirChange::Removed(rel)
+            | DirChange::Modified(rel)
+            | DirChange::RenamedFrom(rel)
+            | DirChange::RenamedTo(rel)) = ch
+            else {
+                continue;
+            };
+            if rel.len() > from.len() && rel.starts_with(&from) && rel[from.len()] == u16::from(b'\\') {
+                rel.splice(..from.len(), to.iter().copied());
+            }
+        }
+    }
+}
+
 /// Applique des changements signalés par la surveillance. Renvoie `true` s'il faut tout
 /// reconstruire (file débordée).
-fn apply(ix: &mut VolumeIndex, root: &Path, serial: u32, changes: Vec<DirChange>) -> bool {
+fn apply(ix: &mut VolumeIndex, root: &Path, serial: u32, mut changes: Vec<DirChange>) -> bool {
+    /// Élément créé, renommé ou modifié, tel qu'il est maintenant sur le disque.
+    struct Present {
+        rec: u32,
+        full: PathBuf,
+        entry: fx_win::listing::OwnedEntry,
+        /// Vient d'apparaître sous ce chemin (et pas seulement modifié).
+        appeared: bool,
+    }
+    follow_renames(&mut changes);
     // Suppressions : l'élément et, pour un dossier, ses descendants.
     let mut removed: HashSet<(u32, String)> = HashSet::new();
     // Ancien nom d'un renommage : l'élément seul. Le nouveau nom le réinsère avec le même
     // enregistrement ; ses descendants, qui le désignent par ce numéro, le suivent.
     let mut renamed: HashSet<(u32, String)> = HashSet::new();
-    let mut touched: Vec<Vec<u16>> = Vec::new();
+    let mut touched: Vec<(Vec<u16>, bool)> = Vec::new();
     for ch in changes {
         let (rel, set) = match ch {
             DirChange::Overflow => return true,
             DirChange::Gone => continue,
             DirChange::Removed(rel) => (rel, &mut removed),
             DirChange::RenamedFrom(rel) => (rel, &mut renamed),
-            DirChange::Added(rel) | DirChange::RenamedTo(rel) | DirChange::Modified(rel) => {
-                touched.push(rel);
+            DirChange::Added(rel) => {
+                touched.push((rel, true));
+                continue;
+            }
+            DirChange::RenamedTo(rel) | DirChange::Modified(rel) => {
+                touched.push((rel, false));
                 continue;
             }
         };
@@ -717,29 +850,46 @@ fn apply(ix: &mut VolumeIndex, root: &Path, serial: u32, changes: Vec<DirChange>
             set.insert((p, name.to_string_lossy().to_lowercase()));
         }
     }
+    let present: Vec<Present> = touched
+        .into_iter()
+        .filter_map(|(rel, appeared)| {
+            let full = root.join(OsString::from_wide(&rel));
+            let name: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(full.file_name()?).collect();
+            let entry = stat_entry(full.parent()?, &name)?;
+            let (r, s) = file_ref(&full)?;
+            let rec = record_of(r).filter(|_| s == serial && r != 0)?;
+            Some(Present {
+                rec,
+                full,
+                entry,
+                appeared,
+            })
+        })
+        .collect();
     let mut seen = std::collections::HashMap::new();
-    let dirs = ix.remove_named(&removed);
-    ix.remove_under(&dirs.into_iter().collect());
+    let gone: HashSet<u32> = ix.remove_named(&removed).into_iter().collect();
+    // Un dossier déplacé est signalé comme retiré puis ajouté : ses descendants, qui le désignent
+    // par son enregistrement, le suivent. Seuls ceux des dossiers vraiment partis sont retirés.
+    let moved: HashSet<u32> = present
+        .iter()
+        .map(|p| p.rec)
+        .filter(|r| gone.contains(r))
+        .collect();
+    ix.remove_under(&gone.difference(&moved).copied().collect());
     ix.remove_named(&renamed);
-    for rel in touched {
-        let full = root.join(OsString::from_wide(&rel));
-        let (Some(parent), Some(name)) = (full.parent(), full.file_name()) else {
-            continue;
-        };
-        let name: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(name).collect();
-        let Some(entry) = stat_entry(parent, &name) else {
-            continue;
-        };
-        let Some((r, s)) = file_ref(&full) else {
-            continue;
-        };
-        let Some(rec) = record_of(r).filter(|_| s == serial && r != 0) else {
-            continue;
-        };
+    let mut walked: HashSet<u32> = HashSet::new();
+    for p in present {
+        let Some(parent) = p.full.parent() else { continue };
         let Some(parent_rec) = ensure_dir(ix, parent, serial, &mut seen) else {
             continue;
         };
-        ix.upsert(rec, parent_rec, &entry.name, entry.attributes);
+        let known = ix.contains(p.rec) || moved.contains(&p.rec);
+        ix.upsert(p.rec, parent_rec, &p.entry.name, p.entry.attributes);
+        // Dossier apparu avec son contenu (restauré de la corbeille, déplacé depuis un endroit non
+        // suivi) : Windows ne signale que lui.
+        if p.appeared && !known && !add_subtree(ix, &p.full, p.rec, p.entry.attributes, &mut walked) {
+            return true;
+        }
     }
     ix.maybe_compact();
     false
@@ -853,8 +1003,93 @@ mod tests {
         assert_eq!(found(&ix, "plan"), [r"C:\Archives\plan.txt"]);
         apply_mft(&mut ix, &rec(102, 100, 0x100, "neuf.md", 0x20));
         assert_eq!(found(&ix, "neuf"), [r"C:\Archives\neuf.md"]);
-        apply_mft(&mut ix, &rec(101, 100, 0x200, "plan.txt", 0x20));
+        apply_mft(&mut ix, &rec(101, 0, 0x200, "", 0)); // suppression : numéro seul
         assert!(found(&ix, "plan").is_empty());
+    }
+
+    #[test]
+    fn earlier_events_follow_a_later_rename_of_their_folder() {
+        use DirChange::*;
+        let mut ch = vec![
+            Added(wide(r"a\x")),
+            Removed(wide(r"a\y")),
+            Added(wide(r"ab\z")),
+            RenamedFrom(wide("a")),
+            RenamedTo(wide("b")),
+            Added(wide(r"a\apres")),
+        ];
+        follow_renames(&mut ch);
+        assert_eq!(
+            ch,
+            [
+                Added(wide(r"b\x")),
+                Removed(wide(r"b\y")),
+                Added(wide(r"ab\z")),
+                RenamedFrom(wide("a")),
+                RenamedTo(wide("b")),
+                Added(wide(r"a\apres")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_moved_folder_keeps_its_content() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let dir = std::fs::canonicalize(tmp.path())?;
+        let dir = PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\"));
+        let (mut ix, root, serial) = chain_index(&dir)?;
+        let (from, to) = (dir.join("depart"), dir.join("arrivee"));
+        std::fs::create_dir_all(from.join(r"lot\fond"))?;
+        std::fs::create_dir(&to)?;
+        std::fs::write(from.join(r"lot\fond\pièce-unique.txt"), b"x")?;
+        // Dossier jamais vu, signalé seul : son contenu est lu avec lui.
+        let added = |p: &Path| DirChange::Added(rel(&root, p));
+        assert!(!apply(&mut ix, &root, serial, vec![added(&from), added(&to)]));
+        assert_eq!(found(&ix, "pièce-unique").len(), 1);
+        // Déplacement : Windows signale un retrait et un ajout du seul dossier.
+        std::fs::rename(from.join("lot"), to.join("lot"))?;
+        let moved = vec![
+            DirChange::Removed(rel(&root, &from.join("lot"))),
+            added(&to.join("lot")),
+        ];
+        assert!(!apply(&mut ix, &root, serial, moved));
+        let expected = to.join(r"lot\fond\pièce-unique.txt").display().to_string();
+        assert_eq!(found(&ix, "pièce-unique"), [expected.as_str()]);
+        // Même chose si le retrait et l'ajout arrivent dans deux lots.
+        apply(&mut ix, &root, serial, vec![DirChange::Removed(rel(&root, &to))]);
+        assert!(found(&ix, "pièce-unique").is_empty());
+        apply(&mut ix, &root, serial, vec![added(&to)]);
+        assert_eq!(found(&ix, "pièce-unique"), [expected]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_index_leaves_a_mark_until_saved() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut ix = VolumeIndex::new('Q');
+        save_cache(dir.path(), &mut ix);
+        let mark = dirty_path(dir.path(), 'Q');
+        assert!(!mark.exists());
+        let mut v = Vol {
+            letter: 'Q',
+            root: PathBuf::from("Q:\\"),
+            serial: 0,
+            index: None,
+            building: false,
+            pending: Vec::new(),
+            stale: false,
+            dirty: false,
+            rebuilds: 0,
+            unloaded: false,
+            mft: false,
+            mft_build: None,
+            mft_pending: Vec::new(),
+        };
+        v.set_dirty(dir.path());
+        assert!(v.dirty && mark.exists());
+        save_cache(dir.path(), &mut ix);
+        assert!(!mark.exists());
+        Ok(())
     }
 
     #[test]

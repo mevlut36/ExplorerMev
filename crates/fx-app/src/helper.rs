@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use fx_core::mft_proto::{Frame, MAX_PAYLOAD, Rec, encoded_len, write_frame};
+use fx_core::mft_proto::{FILE_DELETE, Frame, MAX_PAYLOAD, Rec, encoded_len, write_frame};
 use fx_win::access::{ListChecker, SecurityDescriptor};
 use fx_win::pipe::{PipeClient, is_valid_pipe_name, process_alive};
 use fx_win::usn::{UsnRecord, Volume};
@@ -61,6 +61,18 @@ fn to_rec(r: UsnRecord) -> Rec {
     }
 }
 
+/// Retrait de l'élément `frn`. Ni nom ni parent : il a pu être supprimé d'un dossier que
+/// l'utilisateur ne peut pas ouvrir.
+fn removal(frn: u64) -> Rec {
+    Rec {
+        frn,
+        parent: 0,
+        attributes: 0,
+        reason: FILE_DELETE,
+        name: Vec::new(),
+    }
+}
+
 /// Lots sous la taille maximale d'une trame.
 struct Batcher {
     records: Vec<Rec>,
@@ -100,7 +112,6 @@ fn probe<'a>(vol: &'a Volume, checker: &'a ListChecker) -> impl FnMut(u64) -> bo
 
 const ATTR_DIRECTORY: u32 = 0x10;
 const ROOT_REC: u64 = 5;
-const FILE_DELETE: u32 = 0x0000_0200;
 
 fn rec_of(frn: u64) -> u64 {
     frn & 0xFFFF_FFFF_FFFF
@@ -142,11 +153,35 @@ impl Filter {
             return;
         }
         let rec = rec_of(r.frn);
-        let known = self.dirs.get(&rec).map(|&(_, parent, _)| parent);
-        self.dirs.insert(rec, (r.frn, r.parent, r.security_id));
-        // Déplacement ou nouveaux droits : les réponses en cache peuvent être fausses.
-        if r.reason & (RENAME_NEW_NAME | SECURITY_CHANGE) != 0 || known.is_some_and(|p| p != r.parent) {
+        let now = (r.frn, r.parent, r.security_id);
+        let known = self.dirs.insert(rec, now);
+        // Déplacement, nouveaux droits, ou numéro repris par un autre dossier (NTFS les
+        // réutilise) : les réponses en cache peuvent être fausses.
+        if r.reason & (RENAME_NEW_NAME | SECURITY_CHANGE) != 0 || known.is_some_and(|k| k != now) {
             self.by_dir.clear();
+        }
+    }
+
+    /// L'élément `frn` est supprimé : son numéro ne désigne plus rien de connu.
+    fn forget(&mut self, frn: u64) {
+        let rec = rec_of(frn);
+        if self.dirs.remove(&rec).is_some() {
+            self.by_dir.clear();
+        }
+    }
+
+    /// Ce qu'il faut transmettre pour un enregistrement du journal.
+    fn changed(&mut self, r: UsnRecord, probe: &mut impl FnMut(u64) -> bool) -> Option<Rec> {
+        if r.reason & FILE_DELETE != 0 {
+            self.forget(r.frn);
+            return Some(removal(r.frn));
+        }
+        self.note_dir(&r);
+        if self.allowed(r.parent, probe) {
+            Some(to_rec(r))
+        } else {
+            // Déplacé là où l'utilisateur ne peut pas lister : il disparaît de l'index.
+            (r.reason & RENAME_NEW_NAME != 0).then(|| removal(r.frn))
         }
     }
 
@@ -182,9 +217,9 @@ impl Filter {
             }
             chain.push(cur);
             match self.dirs.get(&rec) {
-                Some(&(_, up, _)) => cur = up,
-                // Dossier jamais vu : on ne connaît pas ses ancêtres.
-                None => {
+                Some(&(full, up, _)) if full == cur => cur = up,
+                // Dossier jamais vu, ou numéro repris depuis par un autre : ancêtres inconnus.
+                _ => {
                     verdict = Some(false);
                     break;
                 }
@@ -229,21 +264,16 @@ pub fn run(args: &[String]) -> ExitCode {
         if !process_alive(a.parent) {
             return ExitCode::SUCCESS;
         }
+        // Volumes dont le journal est devenu illisible : l'interface reprend leur suivi.
+        let mut lost: Vec<char> = Vec::new();
         for o in &mut open {
             let mut raw = Vec::new();
             let result = o.volume.read_journal(o.journal_id, o.next_usn, |r| raw.push(r));
-            // Même filtre que l'énumération ; une suppression passe toujours (elle ne révèle
-            // aucun nom).
-            let mut records = Vec::new();
-            for r in raw {
-                if r.reason & FILE_DELETE == 0 {
-                    o.filter.note_dir(&r);
-                    if !o.filter.allowed(r.parent, &mut probe(&o.volume, &o.checker)) {
-                        continue;
-                    }
-                }
-                records.push(to_rec(r));
-            }
+            // Même filtre que l'énumération ; une suppression ne révèle que son numéro.
+            let records: Vec<Rec> = raw
+                .into_iter()
+                .filter_map(|r| o.filter.changed(r, &mut probe(&o.volume, &o.checker)))
+                .collect();
             match result {
                 Ok(next) => {
                     if next == o.next_usn && records.is_empty() {
@@ -281,8 +311,13 @@ pub fn run(args: &[String]) -> ExitCode {
                     if write_frame(&mut out, &f).is_err() {
                         return ExitCode::SUCCESS;
                     }
+                    lost.push(o.letter);
                 }
             }
+        }
+        open.retain(|o| !lost.contains(&o.letter));
+        if open.is_empty() {
+            return ExitCode::SUCCESS;
         }
     }
 }
@@ -429,6 +464,38 @@ mod tests {
         // Documents déplacé sous Autre : le cache est vidé, la réponse change.
         f.note_dir(&dir(104, 101, 0x2000));
         assert!(!f.allowed(104, &mut probe));
+    }
+
+    #[test]
+    fn deletions_carry_no_name_and_forget_the_folder() {
+        let mut f = Filter::new(true);
+        f.note_dir(&dir(100, 5, 0));
+        f.note_dir(&dir(101, 100, 0));
+        let mut probe = |frn: u64| rec_of(frn) != 101;
+        // Suppression dans un dossier interdit : seul le numéro sort.
+        let secret = UsnRecord {
+            name: "licenciement.docx".encode_utf16().collect(),
+            attributes: 0,
+            ..dir(300, 101, FILE_DELETE)
+        };
+        assert_eq!(f.changed(secret, &mut probe), Some(removal(300)));
+        // Création dans un dossier interdit : rien.
+        assert_eq!(f.changed(dir(301, 101, 0x100), &mut probe), None);
+        // Déplacement vers un dossier interdit : retiré de l'index.
+        assert_eq!(
+            f.changed(dir(302, 101, RENAME_NEW_NAME), &mut probe),
+            Some(removal(302))
+        );
+
+        // Le numéro 100 (accepté) est libéré puis repris par un dossier interdit : nouvelle
+        // référence, donc nouveau contrôle.
+        assert!(f.allowed(100, &mut probe));
+        assert!(f.changed(dir(100, 5, FILE_DELETE), &mut probe).is_some());
+        assert!(!f.allowed(100, &mut probe), "dossier supprimé");
+        let reused = 100 | (2 << 48);
+        f.note_dir(&dir(reused, 5, 0));
+        assert!(!f.allowed(reused, &mut |_| false));
+        assert!(!f.allowed(100, &mut |_| true), "ancienne référence");
     }
 
     #[test]

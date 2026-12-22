@@ -207,6 +207,26 @@ pub fn is_agent_running() -> bool {
     agent_window().is_some()
 }
 
+/// Lance l'agent (`exe --hotkey-agent`) s'il ne tourne pas déjà. Il vit toute la session : il
+/// n'hérite ni de la console (la commande qui l'a lancé rend la main), ni du dossier courant (une
+/// clé USB resterait « utilisée »).
+pub fn start_agent(exe: &std::path::Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    if is_agent_running() {
+        return Ok(());
+    }
+    let mut command = Command::new(exe);
+    command
+        .arg("--hotkey-agent")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(dir) = std::env::var_os("SystemRoot") {
+        command.current_dir(dir);
+    }
+    command.spawn().map(drop)
+}
+
 /// Demande l'arrêt de l'agent. `true` s'il tournait.
 pub fn stop_agent() -> bool {
     let Some(hwnd) = agent_window() else { return false };

@@ -10,8 +10,9 @@ use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Foundation::{HWND, POINT, POINTL};
+use windows::Win32::Foundation::{E_FAIL, HWND, POINT, POINTL, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL,
@@ -24,11 +25,17 @@ use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_
 
 /// `MK_ALT` (oleidl.h) : touche Alt pendant un glisser-déposer, absente du crate `windows`.
 const MK_ALT: MODIFIERKEYS_FLAGS = MODIFIERKEYS_FLAGS(0x20);
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
 use windows::Win32::UI::Shell::{
-    CLSID_DragDropHelper, DragQueryFileW, HDROP, IDropTargetHelper, SHDoDragDrop,
+    CLSID_DragDropHelper, DragQueryFileW, HDROP, IDataObjectAsyncCapability, IDropTargetHelper, SHDoDragDrop,
 };
-use windows::core::{Ref, implement};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+    PostQuitMessage, QS_ALLINPUT, TranslateMessage, WM_QUIT,
+};
+use windows::core::{AgileReference, Interface, PCWSTR, Ref, implement, w};
 
+use crate::handle::OwnedHandle;
 use crate::pidl::ui_object_of;
 
 /// Effets possibles, en bits `DROPEFFECT_*`.
@@ -43,8 +50,125 @@ pub trait DropHandler {
     /// Survol : renvoie la destination proposée (dossier survolé ou courant), ou `None`.
     fn hover(&self, x: i32, y: i32) -> Option<PathBuf>;
     fn leave(&self);
-    /// Dépôt de `paths` dans `dest` avec l'effet choisi.
-    fn drop_files(&self, dest: PathBuf, paths: Vec<PathBuf>, effect: u32);
+    /// Dépôt de `paths` dans `dest` avec l'effet choisi. `completion` doit être rendu
+    /// ([`DropCompletion::finish`]) quand la copie ou le déplacement est terminé : la source
+    /// garde ses fichiers jusque-là.
+    fn drop_files(&self, dest: PathBuf, paths: Vec<PathBuf>, effect: u32, completion: DropCompletion);
+}
+
+/// Fin d'un dépôt, à signaler à la source du glisser-déposer.
+///
+/// Un archiveur, par exemple, extrait dans un dossier temporaire qu'il supprime dès que le dépôt
+/// est terminé. Si la source accepte les dépôts asynchrones, elle est prévenue à la fin de
+/// l'opération ; sinon la cible ne répond qu'à ce moment-là (en continuant de traiter les
+/// messages de la fenêtre). Abandonné sans `finish`, un `DropCompletion` signale un échec.
+pub struct DropCompletion {
+    done: Option<std::sync::Arc<Event>>,
+    source: Option<AgileReference<IDataObjectAsyncCapability>>,
+    effect: u32,
+}
+
+/// Événement noyau partagé entre le thread qui attend et celui de l'opération.
+struct Event {
+    handle: OwnedHandle,
+    /// L'opération a réussi (à lire une fois l'événement signalé).
+    ok: AtomicBool,
+}
+
+// SAFETY: un événement noyau peut être signalé et attendu depuis plusieurs threads à la fois.
+unsafe impl Sync for Event {}
+
+impl DropCompletion {
+    /// L'opération est terminée. À appeler sur un thread COM.
+    pub fn finish(mut self, ok: bool) {
+        self.signal(ok);
+    }
+
+    fn signal(&mut self, ok: bool) {
+        if let Some(source) = self.source.take().and_then(|s| s.resolve().ok()) {
+            // SAFETY: interface COM valide, résolue pour l'appartement de ce thread.
+            let _ = unsafe {
+                source.EndOperation(
+                    if ok { S_OK } else { E_FAIL },
+                    None,
+                    if ok {
+                        reported(self.effect).0
+                    } else {
+                        DROPEFFECT_NONE.0
+                    },
+                )
+            };
+        }
+        if let Some(done) = self.done.take() {
+            done.ok.store(ok, Ordering::Release);
+            // SAFETY: événement vivant, dont `done` partage la propriété.
+            let _ = unsafe { SetEvent(done.handle.0) };
+        }
+    }
+}
+
+impl Drop for DropCompletion {
+    fn drop(&mut self) {
+        self.signal(false);
+    }
+}
+
+/// Effet annoncé à la source. C'est nous qui déplaçons les fichiers : annoncer `MOVE` demanderait
+/// à la source de supprimer ses originaux, y compris un fichier que l'on n'a pas pu déplacer.
+fn reported(effect: u32) -> DROPEFFECT {
+    if effect == EFFECT_MOVE {
+        DROPEFFECT_NONE
+    } else {
+        DROPEFFECT(effect)
+    }
+}
+
+thread_local! {
+    /// Un glissement lancé par cette fenêtre est en cours : la source, c'est nous.
+    static DRAGGING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Attend `done` en laissant vivre la fenêtre (messages traités).
+fn wait_pumping(done: &Event) {
+    loop {
+        // SAFETY: handle d'événement vivant pendant l'attente.
+        let r = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&[done.handle.0]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        if r.0 != WAIT_OBJECT_0.0 + 1 {
+            return; // opération terminée, ou attente impossible
+        }
+        let mut msg = MSG::default();
+        // SAFETY: structure locale ; messages de ce thread seulement.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                // Fermeture demandée : rendue à la boucle principale, qui doit la voir.
+                // SAFETY: appel sans pointeur.
+                unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                return;
+            }
+            // SAFETY: message valide reçu ci-dessus.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+/// La source accepte-t-elle que l'opération continue après le dépôt ? Si oui, elle est prévenue
+/// du début et sera prévenue de la fin.
+fn begin_async(data: &IDataObject) -> Option<AgileReference<IDataObjectAsyncCapability>> {
+    let source: IDataObjectAsyncCapability = data.cast().ok()?;
+    // SAFETY: interface COM valide de la source.
+    unsafe {
+        if !source.GetAsyncMode().ok()?.as_bool() {
+            return None;
+        }
+        let agile = AgileReference::new(&source).ok()?;
+        source.StartOperation(None).ok()?;
+        Some(agile)
+    }
 }
 
 /// Effet par défaut, comme l'Explorateur : Ctrl copie, Maj déplace, Ctrl+Maj ou Alt crée un
@@ -91,11 +215,15 @@ fn hdrop_format() -> FORMATETC {
 pub fn files_of(data: &IDataObject) -> Vec<PathBuf> {
     let fmt = hdrop_format();
     // SAFETY: support obtenu de GetData et libéré par ReleaseStgMedium ; DragQueryFileW lit le
-    // HGLOBAL de type DROPFILES avec des tampons locaux de longueur transmise.
+    // HGLOBAL de type DROPFILES (type vérifié) avec des tampons locaux de longueur transmise.
     unsafe {
         let Ok(mut medium) = data.GetData(&fmt) else {
             return Vec::new();
         };
+        if medium.tymed != TYMED_HGLOBAL.0 as u32 {
+            ReleaseStgMedium(&mut medium);
+            return Vec::new();
+        }
         let hdrop = HDROP(medium.u.hGlobal.0);
         let n = DragQueryFileW(hdrop, u32::MAX, None);
         let mut out = Vec::with_capacity(n as usize);
@@ -218,12 +346,57 @@ impl IDropTarget_Impl for DropTarget_Impl {
         }
         let paths = std::mem::take(&mut *self.paths.borrow_mut());
         let dest = self.dest.borrow_mut().take();
+        let chosen = self.effect.get();
+        let (Some(dest), true) = (dest, chosen != EFFECT_NONE) else {
+            self.handler.leave();
+            return Ok(());
+        };
+        // Glissement parti de cette fenêtre : les fichiers ne vont pas disparaître, rien à attendre.
+        let own = DRAGGING.get();
+        let source = if own {
+            None
+        } else {
+            data.as_ref().and_then(begin_async)
+        };
+        let done = if own || source.is_some() {
+            None
+        } else {
+            // SAFETY: événement sans nom, possédé.
+            unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                .ok()
+                .map(|h| {
+                    std::sync::Arc::new(Event {
+                        handle: OwnedHandle(h),
+                        ok: AtomicBool::new(false),
+                    })
+                })
+        };
+        let completion = DropCompletion {
+            done: done.clone(),
+            source,
+            effect: chosen,
+        };
+        self.handler.drop_files(dest, paths, chosen, completion);
+        // Après le dépôt : `leave` oublie le volet survolé, dont `drop_files` a besoin.
         self.handler.leave();
-        if let Some(dest) = dest
-            && self.effect.get() != EFFECT_NONE
-        {
-            self.handler.drop_files(dest, paths, self.effect.get());
+        if let Some(done) = done {
+            wait_pumping(&done);
+            if !done.ok.load(Ordering::Acquire) {
+                // Rien n'a été fait, ou seulement une partie : ne pas annoncer un succès.
+                // SAFETY: voir DragEnter.
+                unsafe { *effect = DROPEFFECT_NONE };
+                return Ok(());
+            }
         }
+        if chosen == EFFECT_MOVE
+            && let Some(d) = data.as_ref()
+        {
+            // Déplacement « optimisé » : la source sait qu'il est fait et n'a rien à supprimer.
+            let _ = crate::clipboard::set_effect(d, w!("Logical Performed DropEffect"), DROPEFFECT_MOVE);
+            let _ = crate::clipboard::set_effect(d, w!("Performed DropEffect"), DROPEFFECT_NONE);
+        }
+        // SAFETY: voir DragEnter.
+        unsafe { *effect = reported(chosen) };
         Ok(())
     }
 }
@@ -259,6 +432,29 @@ pub fn new_target(hwnd: isize, handler: Box<dyn DropHandler>) -> IDropTarget {
     .into()
 }
 
+/// Joue le dépôt de `paths` au point (`x`, `y`) de la fenêtre, Ctrl enfoncé (copie), avec les
+/// appels qu'OLE ferait. Pour l'auto-test : rien ne bouge à l'écran. Renvoie l'effet annoncé.
+pub fn simulate_copy_drop(
+    hwnd: isize,
+    handler: Box<dyn DropHandler>,
+    paths: &[PathBuf],
+    x: i32,
+    y: i32,
+) -> windows::core::Result<u32> {
+    let data = data_object(paths)?;
+    let target = new_target(hwnd, handler);
+    let (x, y) = crate::shell::client_to_screen(hwnd, x, y);
+    let pt = POINTL { x, y };
+    let mut effect = DROPEFFECT(EFFECT_COPY | EFFECT_MOVE);
+    // SAFETY: appels COM sur le thread de la fenêtre, avec des pointeurs locaux valides.
+    unsafe {
+        target.DragEnter(&data, MK_CONTROL, pt, &mut effect)?;
+        effect = DROPEFFECT(EFFECT_COPY | EFFECT_MOVE);
+        target.Drop(&data, MK_CONTROL, pt, &mut effect)?;
+    }
+    Ok(effect.0)
+}
+
 /// Fait de la fenêtre `hwnd` une cible de dépôt de fichiers. À appeler sur son thread, initialisé
 /// par OLE.
 pub fn register(hwnd: isize, handler: Box<dyn DropHandler>) -> windows::core::Result<DropRegistration> {
@@ -283,6 +479,15 @@ pub fn drag_files(hwnd: isize, paths: &[PathBuf]) -> windows::core::Result<u32> 
     let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
     let hwnd = HWND(hwnd as *mut _);
     let data: IDataObject = ui_object_of(hwnd, &refs)?;
+    /// Efface l'indicateur même si le glissement échoue.
+    struct Dragging;
+    impl Drop for Dragging {
+        fn drop(&mut self) {
+            DRAGGING.set(false);
+        }
+    }
+    DRAGGING.set(true);
+    let _dragging = Dragging;
     // SAFETY: thread OLE propriétaire de la souris ; le Shell fournit la source et l'image.
     let effect = unsafe {
         SHDoDragDrop(

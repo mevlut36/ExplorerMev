@@ -23,8 +23,8 @@ use windows::Win32::Security::{
     GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
+    PIPE_ACCESS_INBOUND, ReadFile, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
@@ -255,6 +255,8 @@ impl PipeClient {
                 "nom de tube invalide",
             ));
         }
+        // `SECURITY_ANONYMOUS` : le serveur (non élevé) ne peut pas emprunter l'identité de
+        // l'assistant (élevé) qui se connecte à lui.
         // SAFETY: nom vivant pendant l'appel ; handle possédé.
         let h = unsafe {
             CreateFileW(
@@ -263,7 +265,7 @@ impl PipeClient {
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
+                SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
                 None,
             )
         }?;

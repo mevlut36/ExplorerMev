@@ -47,9 +47,12 @@ Add-AppxPackage .\ExplorerMev_0.1.0_x64.msix
 
 Pour **mettre à jour** un paquet installé, produire le nouveau avec `packaging\package.ps1` (son
 numéro de version croît à chaque production) puis relancer `Add-AppxPackage` ; le certificat est
-réutilisé, il n'y a rien à ré-approuver. Pour désinstaller : `Get-AppxPackage ExplorerMev | Remove-AppxPackage`,
+réutilisé, il n'y a rien à ré-approuver. Pour désinstaller : d'abord `explorermev --default-explorer off`
+si l'option « explorateur par défaut » a été activée (sinon les dossiers ouverts depuis d'autres
+programmes ne s'ouvriraient plus), puis `Get-AppxPackage ExplorerMev | Remove-AppxPackage`,
 puis retirer le certificat (`Get-ChildItem Cert:\LocalMachine\TrustedPeople | Where-Object Subject -like
-"CN=ExplorerMev*" | Remove-Item`). Une distribution publique exige un certificat de signature de code
+"CN=ExplorerMev*" | Remove-Item`). Ce certificat est approuvé pour **toute la machine** : ne le faire que
+sur vos propres postes. Une distribution publique exige un certificat de signature de code
 approuvé.
 
 **winget** : les manifestes de l'archive portable se génèrent avec
@@ -94,7 +97,9 @@ target\release\explorermev.exe --help
 | Ctrl+T, Ctrl+W, Ctrl+Maj+T | Nouvel onglet, fermer l'onglet, rouvrir le dernier fermé |
 | Ctrl+Tab, Ctrl+Maj+Tab | Onglet suivant, précédent |
 | F6 | Double volet (Tab passe d'un volet à l'autre) |
-| F5 / Maj+F5 (double volet) | Copier / déplacer la sélection vers l'autre volet (Ctrl+R actualise) |
+| F5 / Maj+F5 (double volet) | Copier / déplacer la sélection vers l'autre volet (Ctrl+Maj+R actualise) |
+| Ctrl+Z | Annuler la dernière opération sur les fichiers : suppression (restauration depuis la corbeille), renommage, déplacement, copie, collage, glisser-déposer, nouveau dossier ou fichier |
+| Ctrl+R, Ctrl+Y, Ctrl+Maj+Z | Rétablir la dernière opération annulée |
 | Ctrl+Maj+V | Vue détails ou vue icônes (flèches : déplacement en grille) |
 | Alt+P | Volet d'aperçu |
 | Ctrl+Maj+P | Palette de commandes (toutes les commandes, avec recherche) |
@@ -199,14 +204,23 @@ supprimez pas `explorermev.exe` tant que l'option est active** : les dossiers ou
 programmes ne s'ouvriraient plus. Si cela arrive, supprimer à la main
 `HKCU\Software\Classes\Directory\shell\open`, `HKCU\Software\Classes\Drive\shell\open` et
 `HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}`. `explorermev --win-e on|off`
-ne règle que la touche Win+E.
+ne règle que la touche Win+E, jusqu'à la fermeture de la session (l'agent est lancé, mais pas ajouté
+au démarrage) ; `off` est refusé tant qu'ExplorerMev est l'explorateur par défaut.
+
+**Aperçu et fichiers venant d'Internet** : les prévisualiseurs de Windows (PDF, Office…) tournent dans
+un processus séparé, jamais dans ExplorerMev. Un fichier marqué « provient d'Internet » n'est pas ouvert
+de lui-même : le volet propose « Afficher quand même ». Texte brut et images ne sont pas concernés.
+
+**Fermer pendant une copie** : la fenêtre disparaît, mais le programme termine les opérations en cours
+avant de s'arrêter.
 
 **Recherche** (Ctrl+Maj+F) : index des noms de tous les volumes NTFS fixes, construit à la
 première recherche en parcourant les dossiers (sans droits, en priorité arrière-plan), puis tenu
 à jour par une surveillance des volumes. Il est gardé en cache dans
 `%LOCALAPPDATA%\ExplorerMev\index` (relu en 0,2 s) et libéré de la mémoire après 5 minutes sans
 recherche. La commande « Indexation rapide par la MFT (administrateur)… » lance, après
-confirmation et invite de Windows, un petit assistant élevé qui lit la table des fichiers et son
+confirmation (avec un avertissement si le programme se trouve dans un dossier modifiable sans droits
+d'administration) et invite de Windows, un petit assistant élevé qui lit la table des fichiers et son
 journal de modifications ; il ne transmet que les noms des dossiers que votre compte peut
 ouvrir, et s'arrête avec ExplorerMev (détails : [ADR 0003](docs/adr/0003-strategie-index.md)).
 

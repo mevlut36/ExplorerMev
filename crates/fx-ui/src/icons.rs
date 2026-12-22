@@ -34,7 +34,8 @@ pub enum IconKey {
     Item(PathBuf, u32),
     /// Vignette d'un fichier (vue icônes). `None` à la livraison : pas de vignette, l'icône
     /// du type la remplace.
-    Thumb(PathBuf, u32),
+    /// Date et taille du fichier en font partie : une image modifiée a une nouvelle vignette.
+    Thumb(PathBuf, u32, (i64, u64)),
 }
 
 impl IconKey {
@@ -80,7 +81,10 @@ pub fn grid_icon_key(folder: &Folder, entry: u32, px: u32) -> Option<(IconKey, V
     if e.is_dir() || e.is_cloud_online_only() || matches!(key, IconKey::Item(..)) {
         return Some((key, sample));
     }
-    Some((IconKey::Thumb(folder.child_path(entry), px), sample))
+    Some((
+        IconKey::Thumb(folder.child_path(entry), px, (e.modified, e.size)),
+        sample,
+    ))
 }
 
 pub struct Request {
@@ -126,6 +130,11 @@ impl IconLoader {
 
     pub fn request(&self, req: Request) {
         let _ = self.tx.send(req);
+    }
+
+    /// Périme les demandes en attente (elles sont rendues sans résultat).
+    pub fn next_generation(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn generation(&self) -> u64 {
@@ -189,7 +198,7 @@ fn load_raw(req: &Request) -> Option<IconImage> {
         IconKey::Item(path, _) => fx_win::icons::item_icon(path, req.size)
             .or_else(|| fx_win::icons::type_icon(&req.sample_name, false, req.size)),
         // Cache de miniatures de Windows d'abord (aucune lecture du fichier), puis génération.
-        IconKey::Thumb(path, _) => fx_win::icons::thumbnail(path, req.size, true)
+        IconKey::Thumb(path, ..) => fx_win::icons::thumbnail(path, req.size, true)
             .or_else(|| fx_win::icons::thumbnail(path, req.size, false)),
     }
 }
@@ -237,8 +246,10 @@ fn worker(rx: Receiver<Request>, deliver: &dyn Fn(Delivered), generation: &Atomi
         }
         if !held.is_empty() && last_item_at.elapsed() >= SETTLE {
             for req in std::mem::take(&mut held).into_iter().rev() {
-                let img = load(&req);
-                out.push((req.key, Some(img)));
+                // Relu à chaque élément : l'utilisateur a pu changer de dossier entre-temps.
+                let stale = req.generation < generation.load(Ordering::Relaxed);
+                let img = (!stale).then(|| load(&req));
+                out.push((req.key, img));
                 if out.len() >= 16 {
                     deliver(std::mem::take(&mut out));
                 }

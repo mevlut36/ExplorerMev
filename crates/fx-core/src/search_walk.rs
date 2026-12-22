@@ -115,6 +115,44 @@ pub fn build(letter: char, p: &WalkProgress) -> Result<VolumeIndex, String> {
     Ok(ix)
 }
 
+/// Ajoute le contenu du dossier `dir` (enregistrement `rec`), sous-dossiers compris, à un index
+/// existant. `walked` : dossiers déjà parcourus dans ce lot. `false` si le contenu est trop
+/// grand pour être lu ici : l'index est alors à reconstruire.
+pub fn add_subtree(
+    ix: &mut VolumeIndex,
+    dir: &Path,
+    rec: u32,
+    attributes: u32,
+    walked: &mut std::collections::HashSet<u32>,
+) -> bool {
+    /// Dossiers parcourus au plus.
+    const LIMIT: usize = 20_000;
+    let followed = |a: u32| a & ATTR_DIRECTORY != 0 && a & ATTR_REPARSE_POINT == 0;
+    if !followed(attributes) {
+        return true;
+    }
+    let mut stack = vec![(dir.to_path_buf(), rec)];
+    while let Some((dir, rec)) = stack.pop() {
+        if !walked.insert(rec) {
+            continue;
+        }
+        // Un dossier illisible reste indexé, sans son contenu, comme dans `build`.
+        let _ = list_dir(&dir, &ListOptions::default(), &|| false, &mut |e| {
+            let Some(child) = record_of(e.file_id).filter(|_| e.file_id != 0) else {
+                return;
+            };
+            ix.upsert(child, rec, e.name, e.attributes);
+            if followed(e.attributes) {
+                stack.push((dir.join(OsString::from_wide(e.name)), child));
+            }
+        });
+        if walked.len() > LIMIT {
+            return false;
+        }
+    }
+    true
+}
+
 /// Enregistrement MFT du dossier `path`, s'il est sur le volume `serial`.
 pub fn record_of_path(path: &Path, serial: u32) -> Option<u32> {
     let (r, s) = file_ref(path)?;

@@ -348,7 +348,9 @@ fn by_handle<T: DirInfo>(
         let r =
             unsafe { GetFileInformationByHandleEx(handle.0, class, buf.as_mut_ptr().cast(), bytes as u32) };
         if let Err(e) = r {
-            if is(&e, ERROR_NO_MORE_FILES) {
+            // Racine FAT32 vide (sans « . » ni « .. ») : « fichier introuvable ». Le dossier, lui,
+            // vient d'être ouvert : il existe.
+            if is(&e, ERROR_NO_MORE_FILES) || (first && is(&e, ERROR_FILE_NOT_FOUND)) {
                 return Ok(Attempt::Done);
             }
             if first && is_unsupported(&e) {

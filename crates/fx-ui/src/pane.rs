@@ -23,14 +23,16 @@ use fx_core::selection::{Selection, TypeAhead};
 use fx_core::sort::{NameKeys, SortColumn, SortSpec};
 use fx_core::source::FsEvent;
 use fx_win::context_menu::{AppCommand, MenuOptions, MenuOutcome};
+use fx_win::dragdrop::DropCompletion;
 use fx_win::fileop::{FileOp, OpOutcome};
 use slint::platform::{Key, PointerEventButton, WindowEvent as SlintEvent};
 use slint::{ComponentHandle, LogicalPosition, ModelRc, SharedString, VecModel};
 
 use crate::Crumb;
-use crate::app::{with_app, with_ui};
+use crate::app::{post, with_app, with_ui};
 use crate::model::{FolderModel, GridModel};
 use crate::ops::{self, Job};
+use crate::undo::{Origin, Rest};
 
 /// Hauteur d'une ligne de tuiles (`Theme.tile-height` dans app.slint), en pixels logiques.
 pub(crate) const TILE_HEIGHT: f32 = 140.0;
@@ -42,6 +44,13 @@ pub(crate) struct NavTiming {
     pub complete: Option<Duration>,
     pub complete_paint: Option<Duration>,
     pub stats: LoadStats,
+}
+
+/// État du volet au lancement d'une opération sur les fichiers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Started {
+    pub generation: u64,
+    pub touches: u64,
 }
 
 const PAINT_FIRST: u8 = 1;
@@ -132,9 +141,10 @@ pub(crate) struct State {
     pub applying: bool,
     pub queued: Vec<FsEvent>,
     pub rename_entry: Option<u32>,
-    /// Appui sur un élément déjà sélectionné : la sélection ne change qu'au relâchement
-    /// (pour pouvoir glisser plusieurs éléments).
-    pub press_deferred: Option<usize>,
+    /// Appui sur cet élément, déjà sélectionné : la sélection ne change qu'au relâchement (pour
+    /// pouvoir glisser plusieurs éléments). L'élément, et non sa ligne : la liste peut se
+    /// réordonner entre-temps.
+    pub press_deferred: Option<u32>,
     /// Appui sur le nom de l'unique élément déjà sélectionné : un relâchement sur le nom, sans
     /// glissement ni double-clic, lance le renommage (clic lent, comme l'Explorateur).
     pub rename_candidate: bool,
@@ -145,6 +155,19 @@ pub(crate) struct State {
     pub marquee_base: Option<Selection>,
     /// Calculs de taille de dossiers en cours (annulés au changement de dossier).
     pub size_jobs: Vec<Arc<fx_core::size::SizeProgress>>,
+    /// Mise à jour reçue pendant un renommage : appliquée quand il se termine, pour ne pas
+    /// détruire le champ de saisie.
+    pub held: Option<ApplyResult>,
+    /// Une vue (tri, filtre, tailles) est arrivée pendant un renommage : à recalculer ensuite.
+    pub view_stale: bool,
+    /// Incrémenté à chaque action de l'utilisateur dans la liste : le résultat d'une longue copie
+    /// ne remplace pas une sélection faite entre-temps.
+    pub touches: u64,
+    /// `touches` au début du dernier chargement.
+    pub load_touches: u64,
+    /// Opérations en cours sur ce dossier ou un dossier parent : surveillance arrêtée jusqu'à la
+    /// fin de la dernière.
+    pub suspended: Vec<u64>,
 }
 
 /// Dernier état affiché du volet, réappliqué quand il est rattaché à un emplacement.
@@ -234,6 +257,50 @@ impl Pane {
         }
     }
 
+    // ------------------------------------------------------------------ surveillance suspendue
+
+    /// Arrête la surveillance si le dossier affiché est l'un des `items` ou se trouve dedans :
+    /// Windows refuserait de les renommer, de les déplacer ou de les supprimer.
+    /// `job` : l'opération, à rappeler à [`Pane::resume_watch`].
+    pub(crate) fn suspend_watch(&self, job: u64, items: &[&Path]) -> bool {
+        let Some(cur) = self.current_path() else {
+            return false;
+        };
+        if !items.iter().any(|i| fx_win::path::is_inside(&cur, i)) {
+            return false;
+        }
+        let watcher = {
+            let mut st = self.st.borrow_mut();
+            st.suspended.push(job);
+            st.watcher.take()
+        };
+        watcher.is_some()
+    }
+
+    /// Fin de l'opération : relit le dossier et reprend sa surveillance. `renamed` : (ancien,
+    /// nouveau) chemin d'un dossier renommé, que le volet suit.
+    pub(crate) fn resume_watch(self: &Rc<Self>, job: u64, renamed: Option<(&Path, &Path)>) {
+        let others = {
+            let mut st = self.st.borrow_mut();
+            let before = st.suspended.len();
+            st.suspended.retain(|&j| j != job);
+            if st.suspended.len() == before {
+                return;
+            }
+            !st.suspended.is_empty()
+        };
+        let moved = self
+            .current_path()
+            .zip(renamed)
+            .and_then(|(cur, (old, new))| Some(new.join(fx_win::path::relative_to(&cur, old)?)));
+        match moved {
+            Some(path) => self.navigate(path, true, Vec::new()),
+            // Une autre opération vise encore ce dossier : elle le relira.
+            None if others => {}
+            None => self.refresh(),
+        }
+    }
+
     // ------------------------------------------------------------------ services globaux
 
     fn hwnd(&self) -> Option<isize> {
@@ -246,6 +313,24 @@ impl Pane {
 
     fn network_timeout(&self) -> Duration {
         crate::app::with_app_ret(|a| a.network_timeout).unwrap_or(Duration::from_secs(10))
+    }
+
+    /// Dossier affiché dans la liste, seulement si c'est bien l'emplacement courant. Pendant un
+    /// chargement, l'ancienne liste reste visible : aucune commande ne doit agir sur elle.
+    pub(crate) fn listed(&self) -> Option<Arc<Folder>> {
+        let current = self.current_path()?;
+        self.model.folder().filter(|f| f.path() == current)
+    }
+
+    /// L'utilisateur agit dans la liste : on n'y change plus la sélection à sa place.
+    fn touch(&self) {
+        let listed = self.listed().is_some();
+        let mut st = self.st.borrow_mut();
+        st.touches += 1;
+        if st.complete || listed {
+            st.pending_select.clear();
+            st.pending_rename = false;
+        }
     }
 
     fn host_post(&self, job: impl FnOnce(&fx_win::shell_host::HostCtx) + Send + 'static) {
@@ -334,7 +419,9 @@ impl Pane {
     }
     /// Ligne de la vue pour une ligne affichée ; `None` pour un en-tête de groupe ou -1.
     fn view_row(&self, display: i32) -> Option<usize> {
-        usize::try_from(display).ok().and_then(|d| self.model.visible_row(d))
+        usize::try_from(display)
+            .ok()
+            .and_then(|d| self.model.visible_row(d))
     }
     fn ui_rename_row(&self, r: i32) {
         let r = self.display_of(r);
@@ -504,6 +591,16 @@ impl Pane {
     }
 }
 
+impl Drop for Pane {
+    fn drop(&mut self) {
+        // Onglet fermé : ses calculs de taille ne servent plus à personne.
+        for j in self.st.get_mut().size_jobs.drain(..) {
+            j.cancel();
+        }
+        self.loader.cancel();
+    }
+}
+
 impl Pane {
     /// Dossier affiché, `None` sur la page d'accueil ou « Ce PC » (qui ne sont pas des dossiers :
     /// toutes les actions sur le disque sont alors sans effet).
@@ -544,6 +641,8 @@ impl Pane {
             st.rename_gen += 1;
             st.press_deferred = None;
             st.marquee_base = None;
+            st.held = None;
+            st.suspended.clear();
             for j in st.size_jobs.drain(..) {
                 j.cancel();
             }
@@ -575,6 +674,12 @@ impl Pane {
     }
 
     pub(crate) fn navigate(self: &Rc<Self>, path: PathBuf, push: bool, select: Vec<Vec<u16>>) {
+        self.load(path, push, select, false);
+    }
+
+    /// `keep_filter` : même dossier relu (F5, débordement de la surveillance). Le filtre reste,
+    /// sinon « Tout sélectionner » puis « Supprimer » viserait soudain tout le dossier.
+    fn load(self: &Rc<Self>, path: PathBuf, push: bool, select: Vec<Vec<u16>>, keep_filter: bool) {
         if crate::home::is_virtual(&path) {
             self.show_virtual(path, push);
             return;
@@ -594,11 +699,25 @@ impl Pane {
         let spec = {
             let mut st = self.st.borrow_mut();
             st.complete = false;
+            // La liste affichée est encore l'ancienne : les commandes sont refusées (`listed`)
+            // jusqu'aux premiers éléments du nouveau dossier.
+            st.folder = None;
+            st.keys = None;
+            st.held = None;
+            st.view_stale = false;
+            st.load_touches = st.touches;
+            // Relecture du même dossier : une opération qui l'a suspendu est peut-être encore en
+            // cours, il ne faut pas le rouvrir avant sa fin.
+            if !keep_filter {
+                st.suspended.clear();
+            }
             st.pending_since = (!select.is_empty()).then(Instant::now);
             st.pending_select = select;
             st.pending_rename = false;
-            st.filter = Filter::default().with_hidden(self.show_hidden());
-            st.filter_text.clear();
+            if !keep_filter {
+                st.filter = Filter::default().with_hidden(self.show_hidden());
+                st.filter_text.clear();
+            }
             for j in st.size_jobs.drain(..) {
                 j.cancel();
             }
@@ -613,10 +732,13 @@ impl Pane {
             st.spec
         };
         *self.type_ahead.borrow_mut() = TypeAhead::default();
-        self.ui_global(|ui| ui.set_filter_text(SharedString::new()));
         self.model.clear_dir_sizes();
+        self.model.forget_requests();
         self.ui_error(SharedString::new());
-        self.ui_filtering(false);
+        if !keep_filter {
+            self.ui_global(|ui| ui.set_filter_text(SharedString::new()));
+            self.ui_filtering(false);
+        }
         self.ui_loading(true);
         self.ui_global(|ui| ui.set_address_editing(false));
         self.update_nav_ui(&path);
@@ -628,7 +750,8 @@ impl Pane {
         // changement n'est perdu, et l'ouverture d'un dossier réseau ne bloque jamais l'interface.
         let watch: fx_core::source::WatchSink =
             Box::new(move |events| post_pane(pid, move |a| a.on_fs_events(generation, events)));
-        self.loader.load(path, generation, spec, sink, Some(watch));
+        let watch = self.st.borrow().suspended.is_empty().then_some(watch);
+        self.loader.load(path, generation, spec, sink, watch);
         // Dossier qui ne répond pas (partage réseau injoignable) : abandon après le délai.
         let timeout = self.network_timeout();
         slint::Timer::single_shot(timeout, move || {
@@ -684,7 +807,9 @@ impl Pane {
             st.folder = None;
             st.watcher = None;
             st.queued.clear();
+            st.rename_entry = None;
         }
+        self.ui_rename_row(-1);
         tracing::info!("chargement abandonné : {message}");
         self.model.clear();
         self.ui_loading(false);
@@ -758,7 +883,7 @@ impl Pane {
         }
         let Some(cur) = self.current_path() else { return };
         let select = self.selected_names();
-        self.navigate(cur, false, select);
+        self.load(cur, false, select, true);
     }
 
     // ------------------------------------------------------------------ résultats du chargeur
@@ -774,18 +899,18 @@ impl Pane {
                 if generation != self.generation.get() || self.st.borrow().complete {
                     return;
                 }
-                let filter = {
+                let (filter, more) = {
                     let mut st = self.st.borrow_mut();
-                    st.folder = Some(folder.clone());
-                    st.filter.clone()
+                    let more = st.folder.replace(folder.clone()).is_some();
+                    (st.filter.clone(), more)
                 };
-                let len = folder.len();
+                let sel = self.selection_so_far(more, &folder);
                 let visible = if filter.is_identity() {
                     order
                 } else {
                     filter.apply(&folder, &order)
                 };
-                self.model.set_view(Some(folder), visible, Selection::new(len));
+                self.model.set_view(Some(folder), visible, sel);
                 self.mark_rows(false);
                 self.update_status();
             }
@@ -800,21 +925,21 @@ impl Pane {
                 if generation != self.generation.get() {
                     return;
                 }
-                let (filter, needs_resort) = {
+                let (filter, needs_resort, more) = {
                     let mut st = self.st.borrow_mut();
-                    st.folder = Some(folder.clone());
+                    let more = st.folder.replace(folder.clone()).is_some();
                     st.keys = Some(keys);
                     st.complete = true;
                     st.watcher = watcher;
                     st.order = Arc::new(order.clone());
-                    (st.filter.clone(), st.spec != st.load_spec)
+                    (st.filter.clone(), st.spec != st.load_spec, more)
                 };
                 let visible = if filter.is_identity() {
                     order
                 } else {
                     filter.apply(&folder, &order)
                 };
-                let mut sel = Selection::new(folder.len());
+                let mut sel = self.selection_so_far(more, &folder);
                 let pending = self.take_pending(&folder);
                 if let Some((found, _)) = &pending {
                     sel.select_only(found);
@@ -848,7 +973,9 @@ impl Pane {
                     st.complete = true;
                     st.watcher = None;
                     st.queued.clear();
+                    st.rename_entry = None;
                 }
+                self.ui_rename_row(-1);
                 self.model.clear();
                 self.ui_loading(false);
                 self.ui_error(error.user_message().into());
@@ -856,6 +983,35 @@ impl Pane {
                 self.mark_rows(true);
             }
         }
+    }
+
+    /// Sélection faite pendant le chargement : les éléments n'arrivent qu'à la suite des
+    /// précédents (`more`), leurs indices restent donc valables.
+    ///
+    /// Aux premiers éléments d'un dossier relu (F5), la liste remplacée était celle du même
+    /// dossier : ce que l'utilisateur y a sélectionné depuis le début de la relecture sera
+    /// retrouvé par nom.
+    fn selection_so_far(&self, more: bool, folder: &Folder) -> Selection {
+        if more {
+            return self.model.selection().remap(folder.len(), Some);
+        }
+        let old = self.model.folder().filter(|old| old.path() == folder.path());
+        let mut st = self.st.borrow_mut();
+        // Les éléments ont changé de numéro.
+        st.press_deferred = None;
+        st.marquee_base = None;
+        if let Some(old) = old
+            && st.touches != st.load_touches
+        {
+            st.pending_select = self
+                .model
+                .selected()
+                .into_iter()
+                .map(|e| old.name(e).to_vec())
+                .collect();
+            st.pending_since = Some(Instant::now());
+        }
+        Selection::new(folder.len())
     }
 
     /// Entrées attendues (par nom) présentes dans `folder` : retirées de l'attente.
@@ -914,6 +1070,17 @@ impl Pane {
     }
 
     pub(crate) fn flush_queued(self: &Rc<Self>) {
+        if self.st.borrow().rename_entry.is_some() {
+            return;
+        }
+        let held = self.st.borrow_mut().held.take();
+        if let Some(r) = held {
+            self.on_applied(r); // revient ici ensuite
+            return;
+        }
+        if std::mem::take(&mut self.st.borrow_mut().view_stale) {
+            self.recompute_view(true);
+        }
         let events = {
             let mut st = self.st.borrow_mut();
             if !st.complete || st.applying || st.rename_entry.is_some() || st.queued.is_empty() {
@@ -944,13 +1111,24 @@ impl Pane {
         if r.generation != self.generation.get() {
             return;
         }
-        self.st.borrow_mut().applying = false;
+        {
+            let mut st = self.st.borrow_mut();
+            if st.rename_entry.is_some() {
+                st.held = Some(r);
+                return;
+            }
+            st.applying = false;
+        }
         if r.reload {
             self.refresh();
             return;
         }
         // Les recalculs de vue en cours portaient sur l'ancien dossier : on les invalide.
         self.view_seq.set(self.view_seq.get() + 1);
+        let (mut order, mut visible) = (r.order, r.visible);
+        let spec = self.st.borrow().spec;
+        self.order_dirs_by_size(&r.folder, spec, &mut order);
+        self.order_dirs_by_size(&r.folder, spec, &mut visible);
         let old_sel = self.model.selection();
         let old_focus_row = old_sel.focus_row(&self.model.visible());
         let mut sel = old_sel.remap(r.folder.len(), |e| r.map.get(e as usize).copied().flatten());
@@ -959,32 +1137,28 @@ impl Pane {
         if sel.is_empty()
             && !old_sel.is_empty()
             && let Some(row) = old_focus_row
-            && let Some(&e) = r.visible.get(row.min(r.visible.len().saturating_sub(1)))
+            && let Some(&e) = visible.get(row.min(visible.len().saturating_sub(1)))
         {
             sel.select_only(&[e]);
         }
-        let rename_entry = self.st.borrow().rename_entry;
-        let new_rename = rename_entry.and_then(|e| r.map.get(e as usize).copied().flatten());
+        let remapped = |e: u32| r.map.get(e as usize).copied().flatten();
+        {
+            let mut st = self.st.borrow_mut();
+            st.press_deferred = st.press_deferred.and_then(remapped);
+        }
         let needs_view = {
             let mut st = self.st.borrow_mut();
             st.folder = Some(r.folder.clone());
             st.keys = Some(r.keys.clone());
-            st.order = Arc::new(r.order);
-            st.rename_entry = new_rename;
+            st.order = Arc::new(order);
+            st.marquee_base = st.marquee_base.take().map(|b| b.remap(r.folder.len(), remapped));
             st.view_version != st.apply_version
         };
         let pending = self.take_pending(&r.folder);
         if let Some((found, _)) = &pending {
             sel.select_only(found);
         }
-        self.model.set_view(Some(r.folder), r.visible, sel);
-        if let Some(e) = new_rename
-            && let Some(row) = self.model.row_of(e)
-        {
-            self.ui_rename_row(row as i32);
-        } else if rename_entry.is_some() {
-            self.ui_rename_row(-1);
-        }
+        self.model.set_view(Some(r.folder), visible, sel);
         self.after_pending(pending);
         if needs_view {
             self.recompute_view(true);
@@ -1026,14 +1200,19 @@ impl Pane {
         if r.generation != self.generation.get() || r.seq != self.view_seq.get() {
             return;
         }
+        if self.st.borrow().rename_entry.is_some() {
+            self.st.borrow_mut().view_stale = true;
+            return;
+        }
+        let Some(folder) = self.model.folder() else { return };
         let mut visible = r.visible;
         if let Some(mut order) = r.order {
-            self.order_dirs_by_size(r.spec, &mut order);
+            self.order_dirs_by_size(&folder, r.spec, &mut order);
             let mut st = self.st.borrow_mut();
             st.order = Arc::new(order);
             st.load_spec = r.spec;
         }
-        self.order_dirs_by_size(r.spec, &mut visible);
+        self.order_dirs_by_size(&folder, r.spec, &mut visible);
         self.model.set_grouping(r.spec.mixed);
         self.model.set_visible(visible);
         if let Some(row) = self.model.selection().focus_row(&self.model.visible()) {
@@ -1044,12 +1223,9 @@ impl Pane {
 
     /// Tri par taille : les dossiers de tête de `order` suivent leur taille calculée (0 tant
     /// qu'elle est inconnue) ; sans effet pour les autres tris.
-    fn order_dirs_by_size(&self, spec: SortSpec, order: &mut [u32]) {
-        if spec.column != SortColumn::Size {
-            return;
-        }
-        if let Some(folder) = self.model.folder() {
-            fx_core::sort::reorder_dirs_by_size(&folder, order, spec, |e| self.model.dir_size(folder.name(e)));
+    fn order_dirs_by_size(&self, folder: &Folder, spec: SortSpec, order: &mut [u32]) {
+        if spec.column == SortColumn::Size {
+            fx_core::sort::reorder_dirs_by_size(folder, order, spec, |e| self.model.dir_size(folder.name(e)));
         }
     }
 
@@ -1081,10 +1257,15 @@ impl Pane {
         if spec.column != SortColumn::Size || spec.mixed {
             return;
         }
+        if self.st.borrow().rename_entry.is_some() {
+            self.st.borrow_mut().view_stale = true;
+            return;
+        }
+        let Some(folder) = self.model.folder() else { return };
         let mut visible = self.model.visible();
         let before = visible.clone();
-        self.order_dirs_by_size(spec, &mut visible);
-        self.order_dirs_by_size(spec, &mut order);
+        self.order_dirs_by_size(&folder, spec, &mut visible);
+        self.order_dirs_by_size(&folder, spec, &mut order);
         self.st.borrow_mut().order = Arc::new(order);
         if visible != before {
             self.model.set_visible(visible);
@@ -1127,7 +1308,7 @@ impl Pane {
     // ------------------------------------------------------------------ sélection, souris
 
     pub(crate) fn selected_paths(&self) -> Vec<PathBuf> {
-        let Some(folder) = self.model.folder() else {
+        let Some(folder) = self.listed() else {
             return Vec::new();
         };
         self.model
@@ -1138,7 +1319,7 @@ impl Pane {
     }
 
     pub(crate) fn selected_names(&self) -> Vec<Vec<u16>> {
-        let Some(folder) = self.model.folder() else {
+        let Some(folder) = self.listed() else {
             return Vec::new();
         };
         self.model
@@ -1146,6 +1327,36 @@ impl Pane {
             .into_iter()
             .map(|e| folder.name(e).to_vec())
             .collect()
+    }
+
+    /// Avant une action du menu contextuel : resélectionne les éléments visés au moment du clic
+    /// (`names`, sans objet pour le fond du dossier). `false` si le volet a changé de dossier ou si l'un
+    /// d'eux a disparu : l'action ne doit alors viser rien d'autre.
+    pub(crate) fn restore_targets(&self, dir: &Path, names: &[Vec<u16>], background: bool) -> bool {
+        if self.current_path().as_deref() != Some(dir) {
+            return false;
+        }
+        if background {
+            return true;
+        }
+        if names.is_empty() {
+            return false;
+        }
+        let Some(folder) = self.listed() else { return false };
+        let mut current = self.selected_names();
+        let mut wanted = names.to_vec();
+        current.sort_unstable();
+        wanted.sort_unstable();
+        if current == wanted {
+            return true;
+        }
+        let entries: Vec<u32> = names.iter().filter_map(|n| folder.find(n)).collect();
+        if entries.len() != names.len() || entries.iter().any(|&e| self.model.row_of(e).is_none()) {
+            return false;
+        }
+        self.model.update_selection(|s, _| s.select_only(&entries));
+        self.update_status();
+        true
     }
 
     pub(crate) fn row_pointer(self: &Rc<Self>, row: i32, kind: i32, ctrl: bool, shift: bool, on_name: bool) {
@@ -1157,12 +1368,13 @@ impl Pane {
             }
             return;
         };
+        if matches!(kind, 0 | 2 | 3) {
+            self.touch();
+        }
         match kind {
             0 => {
-                let already = self
-                    .model
-                    .entry_at(row)
-                    .is_some_and(|e| self.model.selection().is_selected(e));
+                let pressed = self.model.entry_at(row);
+                let already = pressed.is_some_and(|e| self.model.selection().is_selected(e));
                 let base = (!on_name && ctrl).then(|| self.model.selection());
                 let sole = already && self.model.selected().len() == 1;
                 {
@@ -1172,7 +1384,7 @@ impl Pane {
                     st.rename_candidate = sole && !ctrl && !shift;
                     st.dragging = false;
                     st.marquee_base = base;
-                    st.press_deferred = (already && !ctrl && !shift).then_some(row);
+                    st.press_deferred = pressed.filter(|_| already && !ctrl && !shift);
                 }
                 if !(already && !ctrl && !shift) {
                     self.model.update_selection(|s, v| s.click(v, row, ctrl, shift));
@@ -1188,7 +1400,7 @@ impl Pane {
                     st.dragging = false;
                     d
                 };
-                if let Some(r) = deferred {
+                if let Some(r) = deferred.and_then(|e| self.model.row_of(e)) {
                     self.model.update_selection(|s, v| s.click(v, r, false, false));
                     self.update_status();
                 }
@@ -1246,6 +1458,7 @@ impl Pane {
 
     pub(crate) fn background_pointer(self: &Rc<Self>, kind: i32, ctrl: bool, _shift: bool) {
         self.cancel_slow_rename();
+        self.touch();
         match kind {
             0 => {
                 let base = ctrl.then(|| self.model.selection());
@@ -1318,7 +1531,9 @@ impl Pane {
             Some((a, b)) => self
                 .model
                 .update_selection(|s, v| s.rectangle(v, a, b, base.as_ref())),
-            None => self.model.update_selection(|s, v| s.select_rows(v, &[], base.as_ref())),
+            None => self
+                .model
+                .update_selection(|s, v| s.select_rows(v, &[], base.as_ref())),
         }
         self.update_status();
     }
@@ -1363,7 +1578,7 @@ impl Pane {
 
     /// Survol d'un glisser-déposer : `row` est la ligne sous le pointeur (-1 si aucune).
     pub(crate) fn drop_hover(self: &Rc<Self>, row: i32) -> Option<PathBuf> {
-        let folder = self.model.folder();
+        let folder = self.listed();
         if let (Some(r), Some(folder)) = (self.view_row(row), &folder)
             && let Some(e) = self.model.entry_at(r)
             && folder.entry(e).is_some_and(|en| en.is_dir())
@@ -1380,7 +1595,13 @@ impl Pane {
         }
     }
 
-    pub(crate) fn drop_files(self: &Rc<Self>, dest: PathBuf, paths: Vec<PathBuf>, effect: u32) {
+    pub(crate) fn drop_files(
+        self: &Rc<Self>,
+        dest: PathBuf,
+        paths: Vec<PathBuf>,
+        effect: u32,
+        completion: DropCompletion,
+    ) {
         self.ui_drop_row(-1);
         if paths.is_empty() {
             return;
@@ -1392,6 +1613,7 @@ impl Pane {
                 items: paths,
                 dest,
                 is_move,
+                completion: Some(completion),
             },
             what,
         );
@@ -1403,13 +1625,10 @@ impl Pane {
         if self.st.borrow().rename_entry.is_some() {
             return false;
         }
-        let Some(mut c) = text.chars().next() else {
+        let Some(c) = text.chars().next() else {
             return false;
         };
-        // Ctrl+lettre peut arriver comme caractère de contrôle (0x01 = A).
-        if ctrl && ('\u{1}'..='\u{1a}').contains(&c) {
-            c = (b'a' + (c as u8 - 1)) as char;
-        }
+        self.touch();
         let is = |k: Key| c == char::from(k);
         if alt {
             if is(Key::LeftArrow) {
@@ -1471,7 +1690,7 @@ impl Pane {
             }
         } else if !c.is_control() && (c as u32) < 0xF700 && !ctrl {
             // Saisie au clavier : saute à l'élément dont le nom commence par le texte tapé.
-            let Some(folder) = self.model.folder() else {
+            let Some(folder) = self.listed() else {
                 return true;
             };
             let visible = self.model.visible();
@@ -1533,7 +1752,7 @@ impl Pane {
 
     pub(crate) fn open_selection(self: &Rc<Self>) {
         let pid = self.id;
-        let Some(folder) = self.model.folder() else { return };
+        let Some(folder) = self.listed() else { return };
         let sel = self.model.selected();
         if let [single] = sel[..]
             && folder.entry(single).is_some_and(|e| e.is_dir())
@@ -1639,7 +1858,11 @@ impl Pane {
     }
 
     pub(crate) fn begin_rename(self: &Rc<Self>) {
-        let Some(folder) = self.model.folder() else { return };
+        let Some(folder) = self.listed() else { return };
+        if !self.st.borrow().complete {
+            self.flash_status("Chargement en cours : renommez une fois la liste complète.".into());
+            return;
+        }
         let sel = self.model.selection();
         let entry = match sel.focus() {
             Some(f) if sel.is_selected(f) => Some(f),
@@ -1669,7 +1892,7 @@ impl Pane {
         };
         self.ui_rename_row(-1);
         self.ui_focus_list();
-        let folder = self.model.folder();
+        let folder = self.listed();
         let new_name = text.trim();
         if let Some(folder) = folder {
             let old = folder.display_name(entry);
@@ -1780,16 +2003,52 @@ impl Pane {
         self.run_job(Job::Paste { dest }, "Collage");
     }
 
+    /// Lance une opération demandée par l'utilisateur ; elle devient annulable (Ctrl+Z).
     pub(crate) fn run_job(self: &Rc<Self>, job: Job, what: &'static str) {
+        self.run_job_from(job, what.to_owned(), Origin::User);
+    }
+
+    pub(crate) fn run_job_from(self: &Rc<Self>, job: Job, what: String, origin: Origin) {
         let pid = self.id;
         let owner = self.hwnd().unwrap_or(0);
-        let generation = self.generation.get();
-        ops::spawn(job, owner, move |r| {
-            post_pane(pid, move |a| a.on_job_done(generation, what, r))
+        let at = Started {
+            generation: self.generation.get(),
+            touches: self.st.borrow().touches,
+        };
+        let (id, delay) = crate::app::with_app_ret(|a| a.job_started(&job)).unwrap_or_default();
+        let renamed = match &job {
+            Job::Op(FileOp::Rename { item, .. }) => Some(item.clone()),
+            _ => None,
+        };
+        // Collage après « Couper » : les éléments ne sont connus que sur le thread de l'opération.
+        let suspend = move |items: Vec<PathBuf>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            post(move |a| {
+                let items: Vec<&Path> = items.iter().map(PathBuf::as_path).collect();
+                let _ = tx.send(a.suspend_watches(id, &items));
+            });
+            rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+        };
+        ops::spawn(job, owner, delay, suspend, move |report| {
+            post(move |a| a.on_job_done(id, pid, at, what, origin, renamed, report))
         });
     }
 
-    pub(crate) fn on_job_done(self: &Rc<Self>, generation: u64, what: &str, r: Result<OpOutcome, String>) {
+    pub(crate) fn on_job_done(
+        self: &Rc<Self>,
+        at: Started,
+        what: &str,
+        origin: Origin,
+        r: Result<OpOutcome, String>,
+        rest: Rest,
+    ) {
+        // Ce qui n'a pas pu être annulé ou rétabli.
+        let rest = match (rest, origin) {
+            (Rest::Nothing, _) => "",
+            (Rest::Kept, Origin::Redo) => " · Ctrl+R pour réessayer",
+            (Rest::Kept, _) => " · Ctrl+Z pour réessayer",
+            (Rest::Dropped, _) => " · abandonné après deux échecs",
+        };
         match r {
             Err(e) => {
                 {
@@ -1797,14 +2056,33 @@ impl Pane {
                     st.pending_select.clear();
                     st.pending_rename = false;
                 }
-                tracing::warn!("{what} : {e}");
-                self.flash_status(format!("{what} : {e}"));
+                let msg = match origin {
+                    Origin::User => format!("{what} : {e}"),
+                    Origin::Undo => format!("Impossible d'annuler ({what}) : {e}{rest}"),
+                    Origin::Redo => format!("Impossible de rétablir ({what}) : {e}{rest}"),
+                };
+                tracing::warn!("{msg}");
+                self.flash_status(msg);
             }
             Ok(out) => {
+                let mut msg = match origin {
+                    Origin::User => None,
+                    Origin::Undo => Some(format!("Annulé : {what} (Ctrl+R pour rétablir)")),
+                    Origin::Redo => Some(format!("Rétabli : {what}")),
+                };
                 if out.aborted {
-                    self.flash_status(format!("{what} : opération annulée"));
+                    msg = Some(format!("{what} : opération annulée"));
                 }
-                if generation != self.generation.get() || out.created.is_empty() {
+                if let Some(note) = &out.note {
+                    msg = Some(match msg {
+                        Some(m) => format!("{m} · {note}"),
+                        None => format!("{what} : {note}"),
+                    });
+                }
+                if let Some(msg) = msg {
+                    self.flash_status(format!("{msg}{rest}"));
+                }
+                if at.generation != self.generation.get() || out.created.is_empty() {
                     return;
                 }
                 let Some(cur) = self.current_path() else { return };
@@ -1818,13 +2096,18 @@ impl Pane {
                     return;
                 }
                 self.flash_created(&names);
+                if at.touches != self.st.borrow().touches {
+                    // L'utilisateur a repris la main pendant l'opération : sa sélection reste.
+                    self.st.borrow_mut().pending_rename = false;
+                    return;
+                }
                 {
                     let mut st = self.st.borrow_mut();
                     st.pending_select = names;
                     st.pending_since = Some(Instant::now());
                 }
                 // Les éléments sont peut-être déjà affichés (surveillance plus rapide que nous).
-                if let Some(folder) = self.model.folder()
+                if let Some(folder) = self.listed()
                     && let Some((found, rename)) = self.take_pending(&folder)
                 {
                     self.model.update_selection(|s, _| s.select_only(&found));

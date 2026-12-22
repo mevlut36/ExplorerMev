@@ -94,7 +94,7 @@ fn icons_are_extracted_as_rgba() -> Res {
 
 #[test]
 fn drop_target_receives_shell_data_object() -> Res {
-    use fx_win::dragdrop::{DropHandler, EFFECT_COPY, EFFECT_MOVE, data_object, new_target};
+    use fx_win::dragdrop::{DropCompletion, DropHandler, EFFECT_COPY, EFFECT_MOVE, data_object, new_target};
     use std::sync::{Arc, Mutex};
     use windows::Win32::Foundation::POINTL;
     use windows::Win32::System::Ole::DROPEFFECT;
@@ -104,16 +104,30 @@ fn drop_target_receives_shell_data_object() -> Res {
     struct Recorder {
         dest: PathBuf,
         got: Drops,
+        /// Comme l'application : le volet survolé, oublié par `leave`.
+        over: std::cell::Cell<bool>,
+        ok: Arc<std::sync::atomic::AtomicBool>,
     }
     impl DropHandler for Recorder {
         fn hover(&self, _x: i32, _y: i32) -> Option<PathBuf> {
+            self.over.set(true);
             Some(self.dest.clone())
         }
-        fn leave(&self) {}
-        fn drop_files(&self, dest: PathBuf, paths: Vec<PathBuf>, effect: u32) {
-            if let Ok(mut g) = self.got.lock() {
-                g.push((dest, paths, effect));
-            }
+        fn leave(&self) {
+            self.over.set(false);
+        }
+        fn drop_files(&self, dest: PathBuf, paths: Vec<PathBuf>, effect: u32, completion: DropCompletion) {
+            assert!(self.over.get(), "`leave` appelé avant le dépôt");
+            let ok = self.ok.load(std::sync::atomic::Ordering::SeqCst);
+            // L'opération dure un peu, sur un autre thread : `Drop` doit attendre sa fin.
+            let got = self.got.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if let Ok(mut g) = got.lock() {
+                    g.push((dest, paths, effect));
+                }
+                completion.finish(ok);
+            });
         }
     }
 
@@ -131,11 +145,14 @@ fn drop_target_receives_shell_data_object() -> Res {
     assert_eq!(fx_win::dragdrop::files_of(&data).len(), 2);
 
     let got = Arc::new(Mutex::new(Vec::new()));
+    let ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let target = new_target(
         0,
         Box::new(Recorder {
             dest: dest.clone(),
             got: got.clone(),
+            over: Default::default(),
+            ok: ok.clone(),
         }),
     );
     let pt = POINTL { x: 10, y: 10 };
@@ -150,9 +167,27 @@ fn drop_target_receives_shell_data_object() -> Res {
         assert_eq!(effect.0, EFFECT_COPY, "Ctrl : copie");
         let mut effect = all;
         target.Drop(&data, MK_CONTROL, pt, &mut effect)?;
+        assert_eq!(effect.0, EFFECT_COPY);
+        assert_eq!(
+            got.lock().map_err(|_| "verrou")?.len(),
+            1,
+            "Drop attend la fin de la copie"
+        );
+        // Déplacement : fait par la cible, donc jamais annoncé comme restant à finir.
+        target.DragEnter(&data, MK_LBUTTON, pt, &mut DROPEFFECT(all.0))?;
+        let mut effect = all;
+        target.Drop(&data, MK_LBUTTON, pt, &mut effect)?;
+        assert_eq!(effect.0, 0, "la source ne doit rien supprimer");
+        // Échec de l'opération : pas de copie annoncée.
+        ok.store(false, std::sync::atomic::Ordering::SeqCst);
+        target.DragEnter(&data, MK_CONTROL, pt, &mut DROPEFFECT(all.0))?;
+        let mut effect = all;
+        target.Drop(&data, MK_CONTROL, pt, &mut effect)?;
+        assert_eq!(effect.0, 0, "échec annoncé à la source");
     }
     let got = got.lock().map_err(|_| "verrou")?;
-    assert_eq!(got.len(), 1);
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[1].2, EFFECT_MOVE);
     assert_eq!(got[0].0, dest);
     assert_eq!(got[0].2, EFFECT_COPY);
     let mut names: Vec<String> = got[0]
@@ -215,7 +250,13 @@ fn disk_space_of_system_drive_is_plausible_and_absent_drive_is_none() {
     // Une lettre absente ne renvoie rien (jamais de panique ni de valeur inventée).
     let absent = fx_win::shell::logical_drives()
         .iter()
-        .map(|(p, _)| p.to_string_lossy().chars().next().unwrap_or('?').to_ascii_uppercase())
+        .map(|(p, _)| {
+            p.to_string_lossy()
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_ascii_uppercase()
+        })
         .collect::<Vec<_>>();
     if let Some(letter) = ('D'..='Z').rev().find(|l| !absent.contains(l)) {
         assert!(fx_win::shell::disk_space(&PathBuf::from(format!("{letter}:\\"))).is_none());
@@ -225,8 +266,13 @@ fn disk_space_of_system_drive_is_plausible_and_absent_drive_is_none() {
 #[test]
 fn only_local_lettered_drives_are_local_paths() {
     let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-    assert!(fx_win::shell::is_local_path(&PathBuf::from(format!(r"{system}\Windows"))));
-    assert!(fx_win::shell::is_local_path(&PathBuf::from(format!(r"{}\", system.to_lowercase()))));
+    assert!(fx_win::shell::is_local_path(&PathBuf::from(format!(
+        r"{system}\Windows"
+    ))));
+    assert!(fx_win::shell::is_local_path(&PathBuf::from(format!(
+        r"{}\",
+        system.to_lowercase()
+    ))));
     for p in [
         r"\serveur\partage\dossier",
         r"\wsl.localhost\Ubuntu\home",

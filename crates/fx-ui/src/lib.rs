@@ -29,6 +29,8 @@ mod nav;
 mod ops;
 mod pane;
 mod preview;
+mod store;
+mod undo;
 mod window;
 
 use std::path::PathBuf;

@@ -72,12 +72,31 @@ fn walk<'s>(source: &'s dyn DirSource, dir: PathBuf, p: &'s SizeProgress, scope:
     }
 }
 
+/// Pool réservé aux tailles : sur celui des vues, un gros dossier ferait attendre le tri et le
+/// filtre. Peu de threads, car c'est le disque qui limite.
+fn pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("fx-size-{i}"))
+            .build()
+            .inspect_err(|e| tracing::warn!("pool des tailles non démarré : {e}"))
+            .ok()
+    })
+    .as_ref()
+}
+
 /// Lance le calcul de la taille de `root` sur un thread dédié ; renvoie les compteurs.
 pub fn start(source: Arc<dyn DirSource>, root: PathBuf) -> Arc<SizeProgress> {
     let progress = Arc::new(SizeProgress::default());
     let p = progress.clone();
     let spawned = std::thread::Builder::new().name("fx-size".into()).spawn(move || {
-        rayon::scope(|s| walk(&*source, root, &p, s));
+        match pool() {
+            Some(pool) => pool.scope(|s| walk(&*source, root, &p, s)),
+            None => rayon::scope(|s| walk(&*source, root, &p, s)),
+        }
         p.done.store(true, Ordering::Release);
     });
     if spawned.is_err() {
@@ -102,35 +121,41 @@ pub fn run_queue(
     token: Arc<SizeProgress>,
     mut on_update: impl FnMut(&[u16], u64, bool) + Send + 'static,
 ) {
-    let spawned = std::thread::Builder::new().name("fx-size-queue".into()).spawn(move || {
-        'dirs: for (name, root) in dirs {
-            if token.cancelled.load(Ordering::Relaxed) {
-                break;
-            }
-            let job = start(source.clone(), root);
-            let (mut wait, mut last_bytes, mut last_sent) = (std::time::Duration::from_millis(2), 0u64, std::time::Instant::now());
-            loop {
+    let spawned = std::thread::Builder::new()
+        .name("fx-size-queue".into())
+        .spawn(move || {
+            'dirs: for (name, root) in dirs {
                 if token.cancelled.load(Ordering::Relaxed) {
-                    job.cancel();
-                    break 'dirs;
-                }
-                if job.is_done() {
-                    on_update(&name, job.bytes(), true);
                     break;
                 }
-                let bytes = job.bytes();
-                if bytes != last_bytes && last_sent.elapsed() >= PARTIAL_INTERVAL {
-                    on_update(&name, bytes, false);
-                    (last_bytes, last_sent) = (bytes, std::time::Instant::now());
+                let job = start(source.clone(), root);
+                let (mut wait, mut last_bytes, mut last_sent) = (
+                    std::time::Duration::from_millis(2),
+                    0u64,
+                    std::time::Instant::now(),
+                );
+                loop {
+                    if token.cancelled.load(Ordering::Relaxed) {
+                        job.cancel();
+                        break 'dirs;
+                    }
+                    if job.is_done() {
+                        on_update(&name, job.bytes(), true);
+                        break;
+                    }
+                    let bytes = job.bytes();
+                    if bytes != last_bytes && last_sent.elapsed() >= PARTIAL_INTERVAL {
+                        on_update(&name, bytes, false);
+                        (last_bytes, last_sent) = (bytes, std::time::Instant::now());
+                    }
+                    // Attente croissante : un petit dossier est vu terminé en quelques millisecondes,
+                    // un gros ne consomme presque rien à attendre.
+                    std::thread::sleep(wait);
+                    wait = (wait * 2).min(std::time::Duration::from_millis(50));
                 }
-                // Attente croissante : un petit dossier est vu terminé en quelques millisecondes,
-                // un gros ne consomme presque rien à attendre.
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(std::time::Duration::from_millis(50));
             }
-        }
-        token.done.store(true, Ordering::Release);
-    });
+            token.done.store(true, Ordering::Release);
+        });
     if spawned.is_err() {
         tracing::warn!("calcul automatique des tailles non démarré");
     }
@@ -211,10 +236,18 @@ mod tests {
         let token = Arc::new(SizeProgress::default());
         token.cancel();
         let (tx, rx) = std::sync::mpsc::channel();
-        run_queue(src, vec![(w("a"), PathBuf::from(r"R\a"))], token.clone(), move |_, _, _| {
-            let _ = tx.send(());
-        });
-        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "aucune mise à jour");
+        run_queue(
+            src,
+            vec![(w("a"), PathBuf::from(r"R\a"))],
+            token.clone(),
+            move |_, _, _| {
+                let _ = tx.send(());
+            },
+        );
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "aucune mise à jour"
+        );
         for _ in 0..200 {
             if token.is_done() {
                 break;

@@ -189,10 +189,7 @@ fn hotkey_agent() -> ExitCode {
 
 /// Lance l'agent de raccourci (il tourne déjà : sans effet, l'instance unique est gardée).
 fn start_hotkey_agent(exe: &std::path::Path) {
-    if fx_win::hotkey::is_agent_running() {
-        return;
-    }
-    if let Err(e) = std::process::Command::new(exe).arg("--hotkey-agent").spawn() {
+    if let Err(e) = fx_win::hotkey::start_agent(exe) {
         eprintln!("agent de raccourci non lancé : {e}");
     }
 }
@@ -270,10 +267,26 @@ fn win_e(action: &str) -> ExitCode {
             "on" => {
                 let exe = fx_win::process::launch_path()?;
                 key.enable(&exe)?;
-                format!("Win+E ouvre désormais {}.", exe.display())
+                start_hotkey_agent(&exe);
+                format!(
+                    "Win+E ouvre désormais {} jusqu'à la fermeture de la session (pour que cela dure : \
+                     --default-explorer on).",
+                    exe.display()
+                )
             }
             "off" => {
-                if key.disable()? {
+                // L'agent sert aussi l'option « explorateur par défaut » : il reste si elle est active.
+                let ours = matches!(
+                    fx_win::default_explorer::DefaultExplorer::default().state()?,
+                    fx_win::default_explorer::DefaultState::ExplorerMev(_)
+                );
+                if ours {
+                    bail!(
+                        "ExplorerMev est l'explorateur par défaut, Win+E compris : utiliser --default-explorer off."
+                    );
+                }
+                let agent = fx_win::hotkey::stop_agent();
+                if key.disable()? || agent {
                     "Win+E ouvre de nouveau l'Explorateur.".into()
                 } else {
                     "Win+E n'était pas associé à ExplorerMev : rien à changer.".into()
@@ -353,7 +366,11 @@ fn install_panic_hook() {
 
 fn main() -> ExitCode {
     // Assistant d'indexation élevé : aucun autre traitement (ni configuration, ni interface).
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    // (`args_os` : un nom de fichier UTF-16 invalide en argument ferait paniquer `args`.)
+    let raw: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     if raw.first().map(String::as_str) == Some("--index-helper") {
         return helper::run(&raw[1..]);
     }
@@ -461,6 +478,7 @@ fn main() -> ExitCode {
         "gpu" => "femtovg".to_string(),
         _ => "software".to_string(),
     };
+    fx_win::process::preload_system_dlls(renderer == "femtovg");
     let options = Options {
         start,
         renderer,

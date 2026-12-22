@@ -2,7 +2,7 @@
 // La logique (sélection, raccourcis, commandes) est en Rust : cette interface transmet les
 // événements bruts et affiche l'état.
 
-import { ListView, LineEdit, ScrollView, Palette } from "std-widgets.slint";
+import { Button, ListView, LineEdit, ScrollView, Palette } from "std-widgets.slint";
 
 export struct Row {
     name: string,
@@ -1545,7 +1545,8 @@ export component MainWindow inherits Window {
 
     // --- Volet d'aperçu ---
     in property <bool> preview-visible;
-    // 0 message, 1 texte, 2 image, 3 aperçu natif (fenêtre enfant posée par Rust)
+    // 0 message, 1 texte, 2 image, 3 aperçu natif (fenêtre enfant posée par Rust),
+    // 4 bloqué (fichier venant d'Internet)
     in property <int> preview-kind;
     in property <string> preview-title;
     in property <string> preview-text;
@@ -1636,6 +1637,7 @@ export component MainWindow inherits Window {
     callback new-tab();
     callback toggle-dual();
     callback toggle-preview();
+    callback preview-allow();
     callback pane-activated(pane: int);
     callback sort-by(pane: int, col: int);
     callback row-pointer(pane: int, row: int, kind: int, ctrl: bool, shift: bool, on-name: bool);
@@ -1648,7 +1650,7 @@ export component MainWindow inherits Window {
     callback toggle-view();
     callback rename-commit(pane: int, text: string);
     callback rename-cancel(pane: int);
-    // pane = -1 : touche reçue hors des listes.
+    // pane = -1 : touche reçue hors des listes ; -2 : laissée par un champ de saisie.
     callback key(pane: int, text: string, ctrl: bool, shift: bool, alt: bool) -> bool;
     callback palette-edited(string);
     callback palette-run(int);
@@ -1960,7 +1962,7 @@ export component MainWindow inherits Window {
                 root.open-palette();
                 return accept;
             }
-            if root.key(-1, event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt) {
+            if root.key((filter-edit.has-focus || address-edit.has-focus) ? -2 : -1, event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt) {
                 return accept;
             }
             reject
@@ -2000,7 +2002,7 @@ export component MainWindow inherits Window {
                 }
                 ToolButton {
                     glyph: "\u{E72C}";
-                    tooltip: "Actualiser (F5, Ctrl+R en double volet)";
+                    tooltip: "Actualiser (F5, Ctrl+Maj+R)";
                     clicked => { root.refresh(); }
                 }
                 address-box := Rectangle {
@@ -2323,6 +2325,25 @@ export component MainWindow inherits Window {
                                 color: Theme.text-secondary;
                                 wrap: word-wrap;
                                 horizontal-alignment: center;
+                            }
+                            if root.preview-kind == 4: VerticalLayout {
+                                width: parent.width;
+                                alignment: start;
+                                spacing: 12px;
+                                Text {
+                                    text: "Ce fichier vient d'Internet ou d'un autre ordinateur. Il n'a pas été ouvert : un document piégé peut nuire à l'ordinateur dès son aperçu.";
+                                    font-size: 12px;
+                                    color: Theme.text-secondary;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Button {
+                                        text: "Afficher quand même";
+                                        clicked => { root.preview-allow(); }
+                                    }
+                                }
                             }
                             if root.preview-kind == 1: Text {
                                 width: parent.width;

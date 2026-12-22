@@ -28,6 +28,27 @@ fn times() -> Option<(u64, u64, u64)> {
     Some((ft(creation), ft(kernel), ft(user)))
 }
 
+/// Charge depuis `System32` les DLL que les bibliothèques d'interface demandent par leur seul nom
+/// (`LoadLibrary("uxtheme.dll")`) : Windows les chercherait d'abord à côté du programme, où une
+/// DLL piégée a pu être déposée. Une fois chargées, ce sont elles qui répondent à ce nom. Les DLL
+/// importées à l'édition de liens sont couvertes par `/DEPENDENTLOADFLAG` (`fx-app/build.rs`).
+/// À appeler avant de créer la fenêtre ; `gpu` : le moteur de rendu OpenGL va servir.
+pub fn preload_system_dlls(gpu: bool) {
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    use windows::core::w;
+    let load = |name| {
+        // SAFETY: nom constant terminé par un zéro ; la DLL de Windows reste chargée (jamais
+        // libérée), aucun pointeur vers elle n'est gardé.
+        if let Err(e) = unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) } {
+            tracing::warn!("DLL de Windows non chargée : {e}");
+        }
+    };
+    load(w!("uxtheme.dll"));
+    if gpu {
+        load(w!("opengl32.dll"));
+    }
+}
+
 /// Millisecondes écoulées depuis la création du processus.
 pub fn ms_since_process_start() -> Option<f64> {
     let (creation, _, _) = times()?;

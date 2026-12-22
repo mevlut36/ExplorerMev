@@ -15,8 +15,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
-    FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V1,
-    READ_USN_JOURNAL_DATA_V1, USN_JOURNAL_DATA_V0,
+    FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, USN_JOURNAL_DATA_V0,
 };
 use windows::core::HSTRING;
 
@@ -201,16 +200,10 @@ impl Volume {
         let mut out = vec![0u8; BUFFER];
         let mut start: u64 = 0;
         loop {
-            let input = MFT_ENUM_DATA_V1 {
-                StartFileReferenceNumber: start,
-                LowUsn: 0,
-                HighUsn: high_usn,
-                MinMajorVersion: 2,
-                MaxMajorVersion: 2,
-            };
-            let n = match self.ioctl(FSCTL_ENUM_USN_DATA, as_bytes(&input), &mut out) {
+            let input = enum_request(start, high_usn);
+            let n = match self.ioctl(FSCTL_ENUM_USN_DATA, &input, &mut out) {
                 Ok(n) => n,
-                Err(e) if e.raw_os_error() == Some(ERROR_HANDLE_EOF.0 as i32) => return Ok(()),
+                Err(e) if is_eof(&e) => return Ok(()),
                 Err(e) => return Err(e),
             };
             let Some(next) = u64_at(&out[..n], 0) else {
@@ -234,17 +227,8 @@ impl Volume {
         let mut out = vec![0u8; BUFFER];
         let mut usn = start_usn;
         loop {
-            let input = READ_USN_JOURNAL_DATA_V1 {
-                StartUsn: usn,
-                ReasonMask: 0xFFFF_FFFF,
-                ReturnOnlyOnClose: 0,
-                Timeout: 0,
-                BytesToWaitFor: 0,
-                UsnJournalID: journal_id,
-                MinMajorVersion: 2,
-                MaxMajorVersion: 2,
-            };
-            let n = self.ioctl(FSCTL_READ_USN_JOURNAL, as_bytes(&input), &mut out)?;
+            let input = journal_request(usn, journal_id);
+            let n = self.ioctl(FSCTL_READ_USN_JOURNAL, &input, &mut out)?;
             let Some(next) = u64_at(&out[..n], 0) else {
                 return Ok(usn);
             };
@@ -289,11 +273,37 @@ impl Volume {
     }
 }
 
-/// Octets d'une structure d'entrée `repr(C)` sans pointeurs.
-fn as_bytes<T: Copy>(v: &T) -> &[u8] {
-    // SAFETY: `T` est une structure `repr(C)` de types entiers (entrées des FSCTL), lue en
-    // octets pendant la durée de l'emprunt.
-    unsafe { std::slice::from_raw_parts(v as *const T as *const u8, size_of::<T>()) }
+/// Fin normale de l'énumération ? Une erreur du crate `windows` convertie en `io::Error` porte le
+/// HRESULT (`0x80070026`), pas le code Win32 (38) : les deux formes sont reconnues.
+fn is_eof(e: &io::Error) -> bool {
+    e.raw_os_error()
+        .is_some_and(|c| c == ERROR_HANDLE_EOF.0 as i32 || c == ERROR_HANDLE_EOF.to_hresult().0)
+}
+
+/// Place `bytes` dans `buf` à partir de `at`.
+fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
+    buf[at..at + bytes.len()].copy_from_slice(bytes);
+}
+
+/// `MFT_ENUM_DATA_V1` en octets : référence de départ, USN minimal (0) et maximal, versions 2 à 2.
+fn enum_request(start: u64, high_usn: i64) -> [u8; 32] {
+    let mut b = [0u8; 32];
+    put(&mut b, 0, &start.to_le_bytes());
+    put(&mut b, 16, &high_usn.to_le_bytes());
+    put(&mut b, 24, &2u16.to_le_bytes());
+    put(&mut b, 26, &2u16.to_le_bytes());
+    b
+}
+
+/// `READ_USN_JOURNAL_DATA_V1` en octets : toutes les raisons, sans attente, versions 2 à 2.
+fn journal_request(start_usn: i64, journal_id: u64) -> [u8; 48] {
+    let mut b = [0u8; 48];
+    put(&mut b, 0, &start_usn.to_le_bytes());
+    put(&mut b, 8, &u32::MAX.to_le_bytes());
+    put(&mut b, 32, &journal_id.to_le_bytes());
+    put(&mut b, 40, &2u16.to_le_bytes());
+    put(&mut b, 42, &2u16.to_le_bytes());
+    b
 }
 
 #[cfg(test)]
@@ -313,6 +323,31 @@ mod tests {
         r[58..60].copy_from_slice(&60u16.to_le_bytes());
         r[60..60 + name.len()].copy_from_slice(&name);
         r
+    }
+
+    #[test]
+    fn end_of_enumeration_is_recognized() {
+        let converted: io::Error = windows::core::Error::from(ERROR_HANDLE_EOF).into();
+        assert!(is_eof(&converted), "{converted:?}");
+        assert!(is_eof(&io::Error::from_raw_os_error(38)));
+        assert!(!is_eof(&io::Error::from_raw_os_error(5)));
+    }
+
+    #[test]
+    fn requests_match_the_windows_structures() {
+        use std::mem::offset_of;
+        use windows::Win32::System::Ioctl::{MFT_ENUM_DATA_V1, READ_USN_JOURNAL_DATA_V1};
+        assert_eq!(size_of::<MFT_ENUM_DATA_V1>(), 32);
+        assert_eq!(offset_of!(MFT_ENUM_DATA_V1, HighUsn), 16);
+        assert_eq!(offset_of!(MFT_ENUM_DATA_V1, MinMajorVersion), 24);
+        assert_eq!(offset_of!(MFT_ENUM_DATA_V1, MaxMajorVersion), 26);
+        assert_eq!(size_of::<READ_USN_JOURNAL_DATA_V1>(), 48);
+        assert_eq!(offset_of!(READ_USN_JOURNAL_DATA_V1, ReasonMask), 8);
+        assert_eq!(offset_of!(READ_USN_JOURNAL_DATA_V1, UsnJournalID), 32);
+        assert_eq!(offset_of!(READ_USN_JOURNAL_DATA_V1, MinMajorVersion), 40);
+        assert_eq!(offset_of!(READ_USN_JOURNAL_DATA_V1, MaxMajorVersion), 42);
+        assert_eq!(enum_request(7, 9)[16], 9);
+        assert_eq!(journal_request(3, 8)[32], 8);
     }
 
     #[test]

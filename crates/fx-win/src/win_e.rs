@@ -126,11 +126,12 @@ impl WinEKey {
             return Ok(WinEState::Default);
         };
         let command = Self::read(&cmd, "")?.unwrap_or_default();
+        // Le marqueur seul ne suffit pas : un autre programme a pu remplacer la commande depuis.
         let ours = Self::open(&self.clsid_key())?
             .map(|k| Self::read(&k, OWNER_VALUE))
             .transpose()?
             .flatten()
-            .is_some();
+            .is_some_and(|marker| same_program(&command, &marker));
         Ok(if command.trim().is_empty() {
             WinEState::Default
         } else if ours {
@@ -210,6 +211,11 @@ impl WinEKey {
         }
         check(r)
     }
+}
+
+/// La commande `command` lance-t-elle bien le programme inscrit dans le marqueur ?
+pub(crate) fn same_program(command: &str, marker: &str) -> bool {
+    unquote(command).to_lowercase() == marker.trim().to_lowercase()
 }
 
 pub(crate) fn set_string(key: &Key, name: &str, value: &str) -> windows::core::Result<()> {

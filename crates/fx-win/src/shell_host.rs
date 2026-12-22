@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -48,6 +49,8 @@ pub struct ShellHost {
     hwnd: isize,
     tx: Sender<Job>,
     thread: Option<JoinHandle<()>>,
+    /// Attente maximale à la destruction (`None` : jusqu'à la fin du thread).
+    patience: Option<Duration>,
 }
 
 impl ShellHost {
@@ -64,7 +67,15 @@ impl ShellHost {
             hwnd,
             tx,
             thread: Some(thread),
+            patience: None,
         })
+    }
+
+    /// À la destruction, n'attend pas la fin du thread plus de `limit` : pour un hôte qui appelle
+    /// d'autres programmes (prévisualiseurs), dont l'un peut ne jamais répondre.
+    pub fn give_up_after(mut self, limit: Duration) -> Self {
+        self.patience = Some(limit);
+        self
     }
 
     /// Exécute `job` sur le thread hôte. Renvoie `false` si l'hôte est arrêté.
@@ -94,9 +105,18 @@ impl Drop for ShellHost {
     fn drop(&mut self) {
         // SAFETY: voir `post`. WM_CLOSE détruit la fenêtre, ce qui termine la boucle.
         let _ = unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(t) = self.thread.take() else { return };
+        if let Some(limit) = self.patience {
+            let end = Instant::now() + limit;
+            while !t.is_finished() {
+                if Instant::now() >= end {
+                    tracing::warn!("hôte Shell qui ne répond plus : abandonné");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
+        let _ = t.join();
     }
 }
 
@@ -232,4 +252,24 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     }
     // SAFETY: traitement par défaut avec les paramètres reçus.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stuck_host_does_not_prevent_the_program_from_ending() -> Result<(), String> {
+        let host = ShellHost::start("essai")?.give_up_after(Duration::from_millis(200));
+        let (tx, rx) = channel::<()>();
+        // Tâche bloquée, comme un prévisualiseur qui ne répond pas.
+        assert!(host.post(move |_| {
+            let _ = rx.recv();
+        }));
+        let start = Instant::now();
+        drop(host);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(tx);
+        Ok(())
+    }
 }
