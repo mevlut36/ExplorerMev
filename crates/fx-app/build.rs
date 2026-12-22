@@ -2,6 +2,9 @@ fn main() {
     println!("cargo:rerun-if-changed=res/app.rc");
     println!("cargo:rerun-if-changed=res/app.manifest");
     println!("cargo:rerun-if-changed=res/app.ico");
+    // Les DLL du programme ne viennent que de System32 : une DLL déposée à côté de l'exécutable
+    // (dossier Téléchargements…) n'est jamais chargée à sa place.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     // Version de l'exécutable : celle de Cargo.toml (le paquet et le manifeste winget la
     // reprennent, rien n'est saisi à la main à deux endroits).
     let num = |name: &str| std::env::var(name).unwrap_or_else(|_| "0".into());

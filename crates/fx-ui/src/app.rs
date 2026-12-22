@@ -25,7 +25,8 @@ use crate::icons::IconLoader;
 use crate::model::FolderModel;
 use crate::nav::NavEntry;
 use crate::ops::Job;
-use crate::pane::{Pane, post_pane, same_path, with_pane};
+use crate::pane::{Pane, Started, post_pane, same_path, with_pane};
+use crate::undo::{Finished, Origin, Rest, Take};
 use crate::{MainWindow, MenuItem, NavItem, Options, PaletteItem, SearchItem, TabItem, UiError};
 
 /// Modes de mesure (`--bench-startup`, `--bench-open`…).
@@ -115,6 +116,10 @@ struct CtxState {
     shown: bool,
     /// Contexte du menu, entrées d'extensions comprises dès qu'elles sont connues.
     base: crate::ctxmenu::Context,
+    /// Dossier et éléments visés au moment du clic : la liste peut changer pendant que le menu
+    /// est ouvert (fichier créé, fin d'une copie).
+    folder: PathBuf,
+    names: Vec<Vec<u16>>,
 }
 
 /// Hôte Shell dédié aux extensions de menu (code tiers, parfois lent) : arrêté sans attendre.
@@ -130,12 +135,39 @@ impl Drop for MenuHost {
 
 /// Élément visé par « favoris » : l'élément sélectionné s'il est seul, sinon le dossier affiché.
 fn favorite_target(pane: &Pane) -> Option<PathBuf> {
-    let folder = pane.model.folder();
+    let folder = pane.listed();
     let sel = pane.model.selected();
     match (&folder, sel.as_slice()) {
         (Some(f), [e]) if f.entry(*e).is_some() => Some(f.child_path(*e)),
         _ => pane.current_path(),
     }
+}
+
+/// Commandes qui ouvrent un terminal dans `dir`, par ordre de préférence : Windows Terminal, sinon
+/// l'invite de commandes.
+///
+/// Le dossier n'est **jamais** passé en argument : `wt.exe` lit `;` comme un séparateur de
+/// commandes, et un dossier nommé `a;calc.exe` lancerait un programme. Il est transmis comme
+/// dossier courant, que `.` désigne.
+fn terminal_commands(dir: &Path) -> [std::process::Command; 2] {
+    let mut wt = std::process::Command::new("wt.exe");
+    wt.args(["-d", "."]).current_dir(dir);
+    let mut cmd = std::process::Command::new("cmd.exe");
+    cmd.arg("/K").current_dir(dir);
+    [wt, cmd]
+}
+
+/// Version d'un fichier : chemin, date de modification, taille.
+type FileVersion = (PathBuf, i64, u64);
+
+/// Résultat de la préparation d'un aperçu, hors du thread d'interface.
+enum Preview {
+    /// Prévisualiseur natif affiché.
+    Native,
+    Image(fx_win::icons::IconImage),
+    /// Fichier venant d'Internet : rien n'a été ouvert.
+    Blocked,
+    Message(String),
 }
 
 /// Onglet fermé, pour Ctrl+Maj+T.
@@ -176,7 +208,25 @@ enum Cmd {
     NewFile,
     Appearance,
     Home,
+    Undo,
+    Redo,
 }
+
+/// `slot` d'une touche reçue par un champ de saisie de la fenêtre (voir app.slint).
+const IN_TEXT_FIELD: i32 = -2;
+
+/// Touches modificatrices : seules, elles ne sont jamais une commande.
+const MODIFIERS: [Key; 9] = [
+    Key::Shift,
+    Key::ShiftR,
+    Key::Control,
+    Key::ControlR,
+    Key::Alt,
+    Key::AltGr,
+    Key::Meta,
+    Key::MetaR,
+    Key::CapsLock,
+];
 
 const COMMANDS: &[(Cmd, &str, &str)] = &[
     (Cmd::NewTab, "Nouvel onglet", "Ctrl+T"),
@@ -198,7 +248,13 @@ const COMMANDS: &[(Cmd, &str, &str)] = &[
         "Afficher ou masquer les éléments cachés",
         "Ctrl+H",
     ),
-    (Cmd::Refresh, "Actualiser", "F5 / Ctrl+R"),
+    (
+        Cmd::Undo,
+        "Annuler la dernière opération sur les fichiers",
+        "Ctrl+Z",
+    ),
+    (Cmd::Redo, "Rétablir l'opération annulée", "Ctrl+R / Ctrl+Y"),
+    (Cmd::Refresh, "Actualiser", "F5 / Ctrl+Maj+R"),
     (Cmd::NewFolder, "Nouveau dossier", "Ctrl+Maj+N"),
     (Cmd::NewFile, "Nouveau fichier", ""),
     (Cmd::Appearance, "Apparence : mode clair ou sombre, couleurs…", ""),
@@ -244,6 +300,8 @@ pub(crate) struct App {
     tabs: RefCell<Vec<Rc<Tab>>>,
     active_tab: Cell<usize>,
     closed_tabs: RefCell<Vec<ClosedTab>>,
+    /// Opérations sur les fichiers à annuler (Ctrl+Z) ou à rétablir (Ctrl+R).
+    journal: RefCell<crate::undo::Journal>,
     next_id: Cell<u64>,
     suggest_seq: Cell<u64>,
     session_seq: Cell<u64>,
@@ -287,6 +345,18 @@ pub(crate) struct App {
     preview_host: RefCell<Option<ShellHost>>,
     preview_native: Cell<bool>,
     preview_last_rect: Cell<fx_win::preview::Rect>,
+    /// Fichier venant d'Internet dont l'aperçu est proposé, et ceux que l'utilisateur a acceptés
+    /// (jusqu'à la fermeture, tant que le fichier ne change pas).
+    preview_blocked: RefCell<Option<FileVersion>>,
+    preview_allowed: RefCell<std::collections::HashSet<FileVersion>>,
+    /// Opérations sur les fichiers en cours.
+    jobs: Cell<usize>,
+    /// Fermeture demandée : la fenêtre est masquée jusqu'à la fin des opérations.
+    closing: Cell<bool>,
+    /// Numéro de la dernière opération lancée.
+    job_seq: Cell<u64>,
+    /// Reprise des onglets de la session précédente en cours.
+    restoring: Cell<bool>,
     drop_reg: RefCell<Option<fx_win::dragdrop::DropRegistration>>,
     drop_pane: Cell<Option<u64>>,
     frames: Cell<u64>,
@@ -358,11 +428,18 @@ pub(crate) fn run(options: Options) -> Result<(), UiError> {
         icon_px: Cell::new(16),
         source: Arc::new(WinSource::default()),
         nav_entries: RefCell::default(),
-        favorites: RefCell::new(load_favorites(options.data_dir.as_deref())),
+        favorites: RefCell::new(
+            load_favorites(options.data_dir.as_deref())
+                .inspect_err(|e| tracing::warn!("favoris illisibles : {e}"))
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        ),
         data_dir: options.data_dir.clone(),
         tabs: RefCell::default(),
         active_tab: Cell::new(0),
         closed_tabs: RefCell::default(),
+        journal: RefCell::default(),
         next_id: Cell::new(1),
         suggest_seq: Cell::new(0),
         session_seq: Cell::new(0),
@@ -402,6 +479,12 @@ pub(crate) fn run(options: Options) -> Result<(), UiError> {
         preview_host: RefCell::new(None),
         preview_native: Cell::new(false),
         preview_last_rect: Cell::new(fx_win::preview::Rect::default()),
+        preview_blocked: RefCell::default(),
+        preview_allowed: RefCell::default(),
+        jobs: Cell::new(0),
+        closing: Cell::new(false),
+        job_seq: Cell::new(0),
+        restoring: Cell::new(false),
         drop_reg: RefCell::new(None),
         drop_pane: Cell::new(None),
         frames: Cell::new(0),
@@ -413,6 +496,13 @@ pub(crate) fn run(options: Options) -> Result<(), UiError> {
     APP.with_borrow_mut(|a| *a = Some(app.clone()));
 
     wire_callbacks(&ui);
+    ui.window().on_close_requested(|| {
+        if with_app_ret(|a| a.hide_until_jobs_end()).unwrap_or(false) {
+            slint::CloseRequestResponse::KeepWindowShown
+        } else {
+            slint::CloseRequestResponse::HideWindow
+        }
+    });
     {
         let mut ready = false;
         let maximize = matches!(options.bench, Some(BenchMode::Scroll { maximized: true, .. }));
@@ -508,6 +598,7 @@ fn wire_callbacks(ui: &MainWindow) {
     ui.on_tab_closed(|i| with_app(|a| a.close_tab(i as usize)));
     ui.on_new_tab(|| with_app(|a| a.new_tab_here()));
     ui.on_toggle_dual(|| with_app(|a| a.toggle_dual()));
+    ui.on_preview_allow(|| with_app(|a| a.preview_allow()));
     ui.on_toggle_preview(|| with_app(|a| a.toggle_preview()));
     ui.on_pane_activated(|slot| with_app(|a| a.set_active_pane(slot as usize)));
     ui.on_sort_by(|slot, col| {
@@ -597,12 +688,18 @@ impl fx_win::dragdrop::DropHandler for UiDrop {
     fn leave(&self) {
         with_app(|a| a.drop_leave());
     }
-    fn drop_files(&self, dest: PathBuf, paths: Vec<PathBuf>, effect: u32) {
+    fn drop_files(
+        &self,
+        dest: PathBuf,
+        paths: Vec<PathBuf>,
+        effect: u32,
+        completion: fx_win::dragdrop::DropCompletion,
+    ) {
         with_app(|a| {
             let pane = a.drop_pane.get().and_then(|id| a.find_pane(id));
             a.drop_leave();
             if let Some(p) = pane {
-                p.drop_files(dest, paths, effect);
+                p.drop_files(dest, paths, effect, completion);
             }
         });
     }
@@ -631,7 +728,8 @@ fn slint_lines(lines: Vec<crate::home::Line>, favorites: &[PathBuf]) -> ModelRc<
     use crate::{HomeItem, HomeLine};
     let item = |e: &crate::home::Entry| {
         let icon = e.icon.as_ref().map(|i| {
-            let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&i.rgba, i.width, i.height);
+            let buf =
+                slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&i.rgba, i.width, i.height);
             slint::Image::from_rgba8(buf)
         });
         HomeItem {
@@ -658,16 +756,19 @@ fn slint_lines(lines: Vec<crate::home::Line>, favorites: &[PathBuf]) -> ModelRc<
     ModelRc::new(VecModel::from(lines))
 }
 
-fn load_favorites(dir: Option<&Path>) -> Vec<PathBuf> {
-    let Some(dir) = dir else { return Vec::new() };
-    std::fs::read_to_string(dir.join("favoris.txt"))
-        .map(|t| {
+/// Favoris enregistrés ; `None` si le fichier n'existe pas encore.
+fn load_favorites(dir: Option<&Path>) -> std::io::Result<Option<Vec<PathBuf>>> {
+    let Some(dir) = dir else { return Ok(None) };
+    match std::fs::read_to_string(dir.join("favoris.txt")) {
+        Ok(t) => Ok(Some(
             t.lines()
                 .filter(|l| !l.trim().is_empty())
                 .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
+                .collect(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 impl App {
@@ -805,7 +906,12 @@ impl App {
         }
         let index = {
             let mut tabs = self.tabs.borrow_mut();
-            let at = (self.active_tab.get() + 1).min(tabs.len());
+            // À droite de l'onglet actif ; pendant la reprise de session, à la suite des autres.
+            let at = if self.restoring.get() {
+                tabs.len()
+            } else {
+                (self.active_tab.get() + 1).min(tabs.len())
+            };
             tabs.insert(at, tab);
             at
         };
@@ -902,7 +1008,9 @@ impl App {
         if len == 1 {
             // Dernier onglet : on ferme la fenêtre, comme l'Explorateur.
             self.save_session();
-            let _ = slint::quit_event_loop();
+            if !self.hide_until_jobs_end() {
+                let _ = slint::quit_event_loop();
+            }
             return;
         }
         let tab = self.tabs.borrow_mut().remove(index);
@@ -927,6 +1035,21 @@ impl App {
         }
         self.show_tab();
         self.schedule_session_save();
+    }
+
+    /// Fermeture de la fenêtre : si des opérations sur les fichiers sont en cours, elle est
+    /// seulement masquée (`true`) et le programme se termine avec la dernière. La progression de
+    /// Windows reste visible et permet de les arrêter.
+    fn hide_until_jobs_end(&self) -> bool {
+        if self.jobs.get() == 0 {
+            return false;
+        }
+        tracing::info!(opérations = self.jobs.get(), "fermeture différée");
+        self.closing.set(true);
+        if let Some(h) = self.hwnd.get() {
+            fx_win::dwm::hide_window(h);
+        }
+        true
     }
 
     fn reopen_closed_tab(self: &Rc<Self>) {
@@ -1011,10 +1134,7 @@ impl App {
                 path(&t.panes[1])
             );
         }
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Err(e) = std::fs::write(&file, out) {
+        if let Err(e) = crate::store::write(&file, &out) {
             tracing::warn!("session non enregistrée : {e}");
         }
     }
@@ -1025,6 +1145,7 @@ impl App {
         };
         let mut active = 0usize;
         let mut count = 0;
+        self.restoring.set(true);
         for line in text.lines() {
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.as_slice() {
@@ -1040,11 +1161,10 @@ impl App {
                 _ => {}
             }
         }
+        self.restoring.set(false);
         if count == 0 {
             return false;
         }
-        // `open_tab` insère après l'onglet actif : on remet l'ordre d'origine.
-        self.active_tab.set(0);
         self.activate_tab(active.min(count - 1));
         true
     }
@@ -1170,13 +1290,15 @@ impl App {
         if pane.st.borrow().rename_entry.is_some() {
             return false;
         }
-        let Some(mut c) = text.chars().next() else {
+        // Slint code les touches spéciales dans la plage 0x01–0x1A (Ctrl droit = 0x16) : surtout ne
+        // pas y lire « Ctrl+lettre ». Winit fournit déjà la lettre.
+        let Some(c) = text.chars().next() else {
             return false;
         };
-        if ctrl && ('\u{1}'..='\u{1a}').contains(&c) {
-            c = (b'a' + (c as u8 - 1)) as char;
-        }
         let is = |k: Key| c == char::from(k);
+        if MODIFIERS.into_iter().any(is) {
+            return false;
+        }
         let dual = self.active_tab().dual.get();
         let lower = c.to_ascii_lowercase();
         let cmd = if ctrl && !alt {
@@ -1184,10 +1306,14 @@ impl App {
                 't' if shift => Some(Cmd::ReopenTab),
                 't' => Some(Cmd::NewTab),
                 'w' => Some(Cmd::CloseTab),
-                '\t' => {
-                    self.cycle_tab(if shift { -1 } else { 1 });
+                _ if is(Key::Tab) || is(Key::Backtab) => {
+                    let back = shift || is(Key::Backtab);
+                    self.cycle_tab(if back { -1 } else { 1 });
                     return true;
                 }
+                'z' if shift => Some(Cmd::Redo),
+                'z' => Some(Cmd::Undo),
+                'r' | 'y' if !shift => Some(Cmd::Redo),
                 'r' => Some(Cmd::Refresh),
                 'd' => Some(Cmd::AddFavorite),
                 'c' if shift => Some(Cmd::CopyPath),
@@ -1213,6 +1339,24 @@ impl App {
         } else {
             None
         };
+        if slot == IN_TEXT_FIELD {
+            // En double volet, F5 copie et Maj+F5 déplace la sélection : pas depuis un champ de
+            // saisie, où F5 ne peut vouloir dire qu'actualiser.
+            if is(Key::F5) {
+                self.run_cmd(Cmd::Refresh);
+                return true;
+            }
+            // Touche non utilisée par le champ de saisie (filtre, adresse) : seules les commandes de
+            // fenêtre passent. Ctrl+R ou Suppr ne doivent pas agir sur des fichiers d'ici.
+            use Cmd::*;
+            let window = matches!(
+                cmd,
+                Some(NewTab | CloseTab | ReopenTab | Refresh | ToggleDual | TogglePreview | ToggleView)
+            );
+            if !window && !(alt && !ctrl) {
+                return false;
+            }
+        }
         if let Some(cmd) = cmd {
             self.run_cmd(cmd);
             return true;
@@ -1255,17 +1399,28 @@ impl App {
     fn index_with_mft(self: &Rc<Self>) {
         let owner = self.hwnd.get().unwrap_or(0);
         let posted = self.host_post_raw(move |_| {
-            let ok = fx_win::shell::confirm(
-                owner,
-                "Indexation rapide (MFT)",
+            // Programme remplaçable sans droits d'administration (version portable) : un logiciel
+            // malveillant pourrait se faire accorder ces droits à sa place.
+            let warning = match std::env::current_exe() {
+                Ok(exe) if fx_win::access::is_replaceable(&exe) => format!(
+                    "\n\nAttention : ce programme se trouve dans un dossier que tout logiciel de votre \
+                     session peut modifier :\n{}\nN'acceptez que si vous êtes sûr de son contenu. Le \
+                     paquet MSIX, ou un dossier protégé comme Program Files, n'a pas ce défaut.",
+                    exe.display()
+                ),
+                _ => String::new(),
+            };
+            let text = format!(
+                "{}{warning}\n\nContinuer ?",
                 "ExplorerMev peut lire directement la table des fichiers des volumes NTFS (MFT) et \
                  leur journal de modifications : l'index est construit en quelques secondes et \
                  reste à jour sans surveiller les dossiers.\n\nCela demande les droits \
                  d'administration : Windows va afficher une demande de confirmation. Un petit \
                  assistant tourne alors avec ces droits jusqu'à la fermeture d'ExplorerMev ; il ne \
                  fait que lire et transmettre les noms des fichiers, et seulement ceux des \
-                 dossiers que votre compte peut ouvrir.\n\nContinuer ?",
+                 dossiers que votre compte peut ouvrir."
             );
+            let ok = fx_win::shell::confirm(owner, "Indexation rapide (MFT)", &text);
             if ok {
                 post(|a| {
                     if a.ensure_search_engine()
@@ -1463,6 +1618,131 @@ impl App {
             Cmd::IndexMft => self.index_with_mft(),
             Cmd::DefaultOn => self.set_default_explorer(true),
             Cmd::DefaultOff => self.set_default_explorer(false),
+            Cmd::Undo => self.undo_redo(Origin::Undo),
+            Cmd::Redo => self.undo_redo(Origin::Redo),
+        }
+    }
+
+    // ------------------------------------------------------------------ annuler / rétablir
+
+    /// Ctrl+Z / Ctrl+R : annule la dernière opération sur les fichiers, ou rétablit la dernière
+    /// annulée. L'opération inverse s'exécute comme les autres (dialogues de Windows compris).
+    fn undo_redo(self: &Rc<Self>, origin: Origin) {
+        let pane = self.active_pane();
+        let taken = self.journal.borrow_mut().take(origin);
+        match taken {
+            Take::Run(entry) => pane.run_job_from(Job::Op(entry.op), entry.what, origin),
+            Take::Busy => pane.flash_status("Une annulation est déjà en cours…".into()),
+            Take::Empty => pane.flash_status(
+                if origin == Origin::Redo {
+                    "Rien à rétablir."
+                } else {
+                    "Rien à annuler."
+                }
+                .into(),
+            ),
+        }
+    }
+
+    /// Une opération va commencer. Renvoie le délai à lui laisser pour que Windows libère les
+    /// dossiers dont la surveillance vient d'être arrêtée.
+    ///
+    /// Le numéro renvoyé désigne l'opération jusqu'à [`App::on_job_done`].
+    pub(crate) fn job_started(&self, job: &Job) -> (u64, Duration) {
+        self.jobs.set(self.jobs.get() + 1);
+        let id = self.job_seq.get() + 1;
+        self.job_seq.set(id);
+        let delay = if self.suspend_watches(id, &job.moved_items()) {
+            crate::ops::RELEASE_DELAY
+        } else {
+            Duration::ZERO
+        };
+        (id, delay)
+    }
+
+    /// Arrête, pour l'opération `job`, la surveillance des dossiers affichés situés dans `items`.
+    /// `true` si au moins une a été arrêtée.
+    pub(crate) fn suspend_watches(&self, job: u64, items: &[&Path]) -> bool {
+        let mut suspended = false;
+        for p in self.all_panes() {
+            suspended |= p.suspend_watch(job, items);
+        }
+        suspended
+    }
+
+    /// Fin d'une opération sur les fichiers : tient le journal à jour (même si le volet qui
+    /// l'a lancée a été fermé entre-temps), puis le volet affiche le résultat.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_job_done(
+        self: &Rc<Self>,
+        job: u64,
+        pane: u64,
+        at: Started,
+        what: String,
+        origin: Origin,
+        renamed: Option<PathBuf>,
+        report: crate::ops::Report,
+    ) {
+        self.jobs.set(self.jobs.get().saturating_sub(1));
+        let mut result = report.result;
+        let inverse = result.as_mut().ok().and_then(|out| out.undo.take());
+        let rest = {
+            let mut journal = self.journal.borrow_mut();
+            if origin == Origin::User {
+                if let Some(op) = inverse {
+                    journal.record(what.clone(), op);
+                }
+                Rest::Nothing
+            } else {
+                let end = Finished {
+                    inverse,
+                    remaining: report.remaining,
+                    failed: result.is_err(),
+                };
+                journal.finish(origin, &what, end)
+            }
+        };
+        if self.closing.get() {
+            // La fenêtre est masquée : sans boîte de dialogue, un échec (même partiel) passerait
+            // inaperçu. Elle compte comme une opération : le programme attend qu'elle soit lue.
+            let trouble = match &result {
+                Err(e) => Some(e.clone()),
+                Ok(out) => out.note.clone(),
+            };
+            if let Some(trouble) = trouble {
+                let text = format!("{what} : {trouble}");
+                self.jobs.set(self.jobs.get() + 1);
+                let spawned = std::thread::Builder::new()
+                    .name("fx-message".into())
+                    .spawn(move || {
+                        fx_win::shell::error_box("ExplorerMev", &text);
+                        post(|a| {
+                            a.jobs.set(a.jobs.get().saturating_sub(1));
+                            a.quit_if_idle();
+                        });
+                    });
+                if let Err(e) = spawned {
+                    tracing::error!("message non affiché : {e}");
+                    self.jobs.set(self.jobs.get().saturating_sub(1));
+                }
+            }
+            self.quit_if_idle();
+            return;
+        }
+        let renamed = renamed.and_then(|old| Some((old, result.as_ref().ok()?.created.first()?.clone())));
+        crate::pane::with_pane(pane, |p| p.on_job_done(at, &what, origin, result, rest));
+        for p in self.all_panes() {
+            p.resume_watch(
+                job,
+                renamed.as_ref().map(|(old, new)| (old.as_path(), new.as_path())),
+            );
+        }
+    }
+
+    /// Termine le programme si la fenêtre est fermée et que plus rien n'est en cours.
+    fn quit_if_idle(&self) {
+        if self.closing.get() && self.jobs.get() == 0 {
+            let _ = slint::quit_event_loop();
         }
     }
 
@@ -1479,7 +1759,13 @@ impl App {
             return;
         }
         let what = if is_move { "Déplacement" } else { "Copie" };
-        src.run_job(Job::Drop { items, dest, is_move }, what);
+        let job = Job::Drop {
+            items,
+            dest,
+            is_move,
+            completion: None,
+        };
+        src.run_job(job, what);
     }
 
     /// Éléments visés par une commande : la sélection, sinon le dossier courant.
@@ -1543,8 +1829,8 @@ impl App {
                         match key.enable(&exe) {
                             Ok(()) => {
                                 // Agent Win+E : lancé tout de suite (puis à chaque ouverture de session).
-                                if !fx_win::hotkey::is_agent_running() {
-                                    let _ = std::process::Command::new(&exe).arg("--hotkey-agent").spawn();
+                                if let Err(e) = fx_win::hotkey::start_agent(&exe) {
+                                    tracing::warn!("agent Win+E non lancé : {e}");
                                 }
                                 "ExplorerMev est maintenant l'explorateur par défaut (Win+E et dossiers)."
                                     .to_string()
@@ -1616,17 +1902,16 @@ impl App {
         let _ = std::thread::Builder::new()
             .name("fx-terminal".into())
             .spawn(move || {
-                // Windows Terminal, sinon l'invite de commandes.
-                let wt = std::process::Command::new("wt.exe").arg("-d").arg(&dir).spawn();
-                if wt.is_err() {
-                    let cmd = std::process::Command::new("cmd.exe")
-                        .arg("/K")
-                        .current_dir(&dir)
-                        .spawn();
-                    if let Err(e) = cmd {
-                        let msg = format!("Terminal : {e}");
-                        post_pane(id, move |p| p.flash_status(msg));
+                let mut last = None;
+                for mut command in terminal_commands(&dir) {
+                    match command.spawn() {
+                        Ok(_) => return,
+                        Err(e) => last = Some(e),
                     }
+                }
+                if let Some(e) = last {
+                    let msg = format!("Terminal : {e}");
+                    post_pane(id, move |p| p.flash_status(msg));
                 }
             });
     }
@@ -1634,7 +1919,7 @@ impl App {
     /// Calcule en arrière-plan la taille des dossiers sélectionnés (ou de tous ceux du dossier).
     fn folder_sizes(self: &Rc<Self>) {
         let pane = self.active_pane();
-        let Some(folder) = pane.model.folder() else { return };
+        let Some(folder) = pane.listed() else { return };
         let mut dirs: Vec<u32> = pane
             .model
             .selected()
@@ -1710,6 +1995,9 @@ impl App {
 
     /// Épingle ou désépingle : même liste que les favoris, donc aussi dans le volet de gauche.
     fn home_pin(self: &Rc<Self>, path: PathBuf, pin: bool) {
+        if !self.reread_favorites() {
+            return;
+        }
         {
             let mut favs = self.favorites.borrow_mut();
             let known = favs.iter().any(|f| same_path(f, &path));
@@ -1783,16 +2071,18 @@ impl App {
         self.pc_seq.set(seq);
         let labels = self.drive_labels.borrow().clone();
         let px = self.icon_px.get() * 2;
-        let spawned = std::thread::Builder::new().name("fx-this-pc".into()).spawn(move || {
-            let _com = fx_win::com::ComApartment::sta().ok();
-            let drives = crate::home::collect_drives(&labels, px);
-            post(move |a| {
-                if a.pc_seq.get() == seq {
-                    *a.pc_drives.borrow_mut() = drives;
-                    a.rebuild_pc_lines();
-                }
+        let spawned = std::thread::Builder::new()
+            .name("fx-this-pc".into())
+            .spawn(move || {
+                let _com = fx_win::com::ComApartment::sta().ok();
+                let drives = crate::home::collect_drives(&labels, px);
+                post(move |a| {
+                    if a.pc_seq.get() == seq {
+                        *a.pc_drives.borrow_mut() = drives;
+                        a.rebuild_pc_lines();
+                    }
+                });
             });
-        });
         if let Err(e) = spawned {
             tracing::error!("page « Ce PC » non chargée : {e}");
         }
@@ -1807,7 +2097,12 @@ impl App {
     fn add_favorite(self: &Rc<Self>) {
         let pane = self.active_pane();
         // Un seul élément sélectionné (dossier ou fichier), sinon le dossier affiché.
-        let Some(target) = favorite_target(&pane) else { return };
+        let Some(target) = favorite_target(&pane) else {
+            return;
+        };
+        if !self.reread_favorites() {
+            return;
+        }
         if self.favorites.borrow().iter().any(|f| same_path(f, &target)) {
             pane.flash_status("Déjà dans les favoris.".into());
             return;
@@ -1821,7 +2116,12 @@ impl App {
     /// Retire des favoris l'élément visé (sélection unique ou dossier affiché).
     fn remove_favorite_target(self: &Rc<Self>) {
         let pane = self.active_pane();
-        let Some(target) = favorite_target(&pane) else { return };
+        let Some(target) = favorite_target(&pane) else {
+            return;
+        };
+        if !self.reread_favorites() {
+            return;
+        }
         let before = self.favorites.borrow().len();
         self.favorites.borrow_mut().retain(|f| !same_path(f, &target));
         if self.favorites.borrow().len() == before {
@@ -1836,6 +2136,9 @@ impl App {
     fn remove_favorite(self: &Rc<Self>) {
         let pane = self.active_pane();
         let Some(cur) = pane.current_path() else { return };
+        if !self.reread_favorites() {
+            return;
+        }
         let before = self.favorites.borrow().len();
         self.favorites.borrow_mut().retain(|f| !same_path(f, &cur));
         if self.favorites.borrow().len() == before {
@@ -1845,6 +2148,26 @@ impl App {
         self.save_favorites();
         pane.sync_global();
         pane.flash_status("Retiré des favoris".into());
+    }
+
+    /// Reprend les favoris enregistrés avant de les modifier : une autre fenêtre a pu en ajouter,
+    /// qu'un enregistrement de cette fenêtre effacerait.
+    /// `false` : fichier illisible pour l'instant. Il ne faut alors rien enregistrer, la liste en
+    /// mémoire peut être incomplète.
+    fn reread_favorites(&self) -> bool {
+        if self.bench.borrow().is_some() {
+            return true;
+        }
+        match load_favorites(self.data_dir.as_deref()) {
+            Ok(Some(f)) => *self.favorites.borrow_mut() = f,
+            Ok(None) => {}
+            Err(e) => {
+                self.active_pane()
+                    .flash_status(format!("Favoris illisibles, rien n'a été modifié : {e}"));
+                return false;
+            }
+        }
+        true
     }
 
     fn save_favorites(&self) {
@@ -1859,8 +2182,7 @@ impl App {
             .iter()
             .map(|p| format!("{}\n", p.display()))
             .collect();
-        let _ = std::fs::create_dir_all(dir);
-        if let Err(e) = std::fs::write(dir.join("favoris.txt"), text) {
+        if let Err(e) = crate::store::write(&dir.join("favoris.txt"), &text) {
             tracing::warn!("favoris non enregistrés : {e}");
         }
     }
@@ -1928,8 +2250,10 @@ impl App {
             .into_iter()
             .filter_map(|e| {
                 let en = folder.entry(e)?;
-                (en.is_dir() && en.attributes & ATTR_REPARSE_POINT == 0 && matches!(en.cloud_state(), CloudState::None))
-                    .then(|| (folder.name(e).to_vec(), folder.child_path(e)))
+                (en.is_dir()
+                    && en.attributes & ATTR_REPARSE_POINT == 0
+                    && matches!(en.cloud_state(), CloudState::None))
+                .then(|| (folder.name(e).to_vec(), folder.child_path(e)))
             })
             .take(1000)
             .collect();
@@ -1961,14 +2285,21 @@ impl App {
         if pane.current_path().is_none() {
             return;
         }
+        // Chargement en cours : la liste affichée est encore celle de l'ancien dossier.
+        if !background && pane.listed().is_none() {
+            return;
+        }
         let (count, single_dir) = if background {
             (0, false)
         } else {
             let sel = pane.model.selected();
             let dirs = pane
-                .model
-                .folder()
-                .map(|f| sel.iter().filter(|&&e| f.entry(e).is_some_and(|x| x.is_dir())).count())
+                .listed()
+                .map(|f| {
+                    sel.iter()
+                        .filter(|&&e| f.entry(e).is_some_and(|x| x.is_dir()))
+                        .count()
+                })
                 .unwrap_or(0);
             (sel.len(), sel.len() == 1 && dirs == 1)
         };
@@ -1990,6 +2321,8 @@ impl App {
             icons_view: pane.ui_snapshot().view_mode == 1,
             shell: Vec::new(),
             submenu: None,
+            undo: self.journal.borrow().next_label(Origin::Undo).map(str::to_owned),
+            redo: self.journal.borrow().next_label(Origin::Redo).map(str::to_owned),
         };
         // Position du clic dans la fenêtre, en pixels logiques.
         let scale = self.ui.window().scale_factor().max(0.5);
@@ -2005,12 +2338,22 @@ impl App {
             seq,
             shown: false,
             base,
+            folder: pane.current_path().unwrap_or_default(),
+            names: if background {
+                Vec::new()
+            } else {
+                pane.selected_names()
+            },
         });
         // Les extensions du Shell (« Ouvrir avec Code »…) sont interrogées sur un thread à part :
         // le menu s'affiche dès qu'elles ont répondu, sans attendre au-delà de 350 ms (une
         // extension lente ne gèle jamais le menu) ; les entrées tardives s'y ajoutent.
         let folder = pane.current_path().unwrap_or_default();
-        let paths = if background { Vec::new() } else { pane.selected_paths() };
+        let paths = if background {
+            Vec::new()
+        } else {
+            pane.selected_paths()
+        };
         let posted = self.menu_host.0.as_ref().is_some_and(|h| {
             h.post(move |ctx| {
                 let entries = fx_win::shell_entries::prepare(ctx, &folder, &paths);
@@ -2028,7 +2371,9 @@ impl App {
     fn on_ctx_entries(&self, seq: u64, entries: Vec<fx_win::shell_entries::ShellEntry>) {
         let shown = {
             let mut g = self.ctx_menu.borrow_mut();
-            let Some(st) = g.as_mut().filter(|s| s.seq == seq) else { return };
+            let Some(st) = g.as_mut().filter(|s| s.seq == seq) else {
+                return;
+            };
             st.base.shell = entries.into_iter().map(shell_item).collect();
             st.shown
         };
@@ -2043,7 +2388,9 @@ impl App {
     fn show_ctx(&self, seq: u64) {
         {
             let mut g = self.ctx_menu.borrow_mut();
-            let Some(st) = g.as_mut().filter(|s| s.seq == seq && !s.shown) else { return };
+            let Some(st) = g.as_mut().filter(|s| s.seq == seq && !s.shown) else {
+                return;
+            };
             st.shown = true;
         }
         self.update_ctx_menu(true);
@@ -2082,6 +2429,8 @@ impl App {
                 .collect();
             ModelRc::new(VecModel::from(v))
         };
+        // Des entrées tardives décalent les autres : l'entrée active reste la même commande.
+        let hot = (!reset_hot).then(|| self.hot_id()).flatten();
         let window = self.ui.window();
         let scale = window.scale_factor().max(0.5);
         let size = window.size();
@@ -2102,18 +2451,29 @@ impl App {
         self.ui.set_ctx_items(to_model(false));
         self.ui.set_ctx_x(x);
         self.ui.set_ctx_y(y);
-        if reset_hot {
-            self.ui.set_ctx_hot(-1);
-        }
+        let row = hot.and_then(|id| self.ctx_ids().position(|(i, _)| i == id));
+        self.ui.set_ctx_hot(row.map_or(-1, |r| r as i32));
+    }
+
+    /// Entrées du menu affiché, dans l'ordre de `ctx-hot` (la rangée d'icônes, puis les entrées) :
+    /// identifiant et « peut être choisie ».
+    fn ctx_ids(&self) -> impl Iterator<Item = (i32, bool)> {
+        let all: Vec<(i32, bool)> = slint::Model::iter(&self.ui.get_ctx_quick())
+            .chain(slint::Model::iter(&self.ui.get_ctx_items()))
+            .map(|i| (i.id, i.enabled && !i.separator))
+            .collect();
+        all.into_iter()
+    }
+
+    /// Identifiant de l'entrée active, si elle peut être choisie.
+    fn hot_id(&self) -> Option<i32> {
+        let hot = usize::try_from(self.ui.get_ctx_hot()).ok()?;
+        self.ctx_ids().nth(hot).filter(|&(_, ok)| ok).map(|(id, _)| id)
     }
 
     /// Flèches haut et bas dans le menu contextuel.
     fn ctx_navigate(&self, delta: i32) {
-        // Même ordre que `ctx-hot` : la rangée d'icônes, puis les entrées.
-        let selectable: Vec<bool> = slint::Model::iter(&self.ui.get_ctx_quick())
-            .chain(slint::Model::iter(&self.ui.get_ctx_items()))
-            .map(|i| i.enabled && !i.separator)
-            .collect();
+        let selectable: Vec<bool> = self.ctx_ids().map(|(_, ok)| ok).collect();
         let next = crate::ctxmenu::next_hot(&selectable, self.ui.get_ctx_hot(), delta);
         self.ui.set_ctx_hot(next);
     }
@@ -2144,13 +2504,22 @@ impl App {
                 }
             }
         }
-        let Some(state) = self.ctx_menu.borrow_mut().take() else { return };
-        let Some(pane) = self.find_pane(state.pane) else { return };
+        let Some(state) = self.ctx_menu.borrow_mut().take() else {
+            return;
+        };
+        let Some(pane) = self.find_pane(state.pane) else {
+            return;
+        };
         // Les commandes partagées agissent sur le volet actif : c'est celui du clic.
         if let Some(slot) = pane.slot.get() {
             self.set_active_pane(slot);
         }
         pane.ui_focus_list();
+        // La liste a pu changer depuis le clic : l'action vise les éléments du clic, ou rien.
+        if !pane.restore_targets(&state.folder, &state.names, state.background) {
+            pane.flash_status("Les éléments visés ne sont plus là : rien n'a été fait.".into());
+            return;
+        }
         // Commande d'une extension du Shell : exécutée sur le thread qui l'a préparée.
         if let Some(index) = shell_index {
             let owner = self.hwnd.get().unwrap_or(0);
@@ -2172,7 +2541,7 @@ impl App {
         match action {
             Action::Open => pane.open_selection(),
             Action::OpenNewTab => {
-                if let Some(folder) = pane.model.folder()
+                if let Some(folder) = pane.listed()
                     && let [e] = pane.model.selected()[..]
                     && folder.entry(e).is_some_and(|x| x.is_dir())
                 {
@@ -2194,6 +2563,8 @@ impl App {
             Action::Refresh => pane.refresh(),
             Action::ToggleView => pane.toggle_view(),
             Action::SelectAll => self.run_cmd(Cmd::SelectAll),
+            Action::Undo => self.run_cmd(Cmd::Undo),
+            Action::Redo => self.run_cmd(Cmd::Redo),
             Action::Back => {}
             Action::More => pane.show_menu(state.background, state.screen.0, state.screen.1),
         }
@@ -2239,10 +2610,21 @@ impl App {
         self.ui.set_preview_text(text.into());
     }
 
+    /// « Afficher quand même » : l'utilisateur accepte l'aperçu de ce fichier venant d'Internet.
+    fn preview_allow(self: &Rc<Self>) {
+        let Some(version) = self.preview_blocked.borrow_mut().take() else {
+            return;
+        };
+        self.preview_allowed.borrow_mut().insert(version);
+        self.update_preview();
+    }
+
     fn preview_host(&self) -> bool {
         if self.preview_host.borrow().is_none() {
             match ShellHost::start("fx-preview") {
-                Ok(h) => *self.preview_host.borrow_mut() = Some(h),
+                Ok(h) => {
+                    *self.preview_host.borrow_mut() = Some(h.give_up_after(Duration::from_secs(2)));
+                }
                 Err(e) => {
                     tracing::warn!("hôte d'aperçu indisponible : {e}");
                     return false;
@@ -2258,7 +2640,7 @@ impl App {
 
     fn close_native_preview(&self) {
         if self.preview_native.replace(false) {
-            self.preview_post(|_| crate::preview::close_native());
+            self.preview_post(|_| crate::preview::close_native(None));
         }
     }
 
@@ -2295,6 +2677,7 @@ impl App {
         };
         let name = folder.display_name(entry);
         let path = folder.child_path(entry);
+        let version: FileVersion = (path.clone(), e.modified, e.size);
         if e.is_dir() {
             self.preview_message(name, "Dossier");
             return;
@@ -2333,44 +2716,49 @@ impl App {
         let parent = self.hwnd.get().unwrap_or(0);
         let rect = self.preview_rect();
         let px = (rect.width.max(rect.height)).clamp(64, 1024) as u32;
+        let allowed = self.preview_allowed.borrow().contains(&version);
         let ok = self.preview_post(move |_| {
             // Prévisualiseur natif pour les documents ; vignette du Shell pour les images et à
             // défaut.
-            let native = if image {
-                Ok(false)
+            let thumbnail = || fx_win::icons::thumbnail(&path, px, false).map(Preview::Image);
+            let none = || Preview::Message("Aucun aperçu disponible pour ce type de fichier.".into());
+            let outcome = if image {
+                thumbnail().unwrap_or_else(none)
+            } else if !allowed && crate::preview::is_blocked(&path, &ext) {
+                Preview::Blocked
             } else {
-                crate::preview::open_native(parent, rect, &path, &ext)
-            };
-            let outcome = match native {
-                Ok(true) => Ok(None),
-                Ok(false) | Err(_) => match fx_win::icons::thumbnail(&path, px, false) {
-                    Some(img) => Ok(Some(img)),
-                    None => Err(native
-                        .err()
-                        .unwrap_or_else(|| "Aucun aperçu disponible pour ce type de fichier.".into())),
-                },
+                match crate::preview::open_native(seq, parent, rect, &path, &ext) {
+                    Ok(true) => Preview::Native,
+                    Ok(false) => thumbnail().unwrap_or_else(none),
+                    Err(e) => thumbnail().unwrap_or(Preview::Message(e)),
+                }
             };
             post(move |a| {
                 if a.preview_seq.get() != seq {
-                    // Sélection changée entre-temps : on ferme ce qui vient d'être ouvert.
-                    a.preview_native.set(true);
-                    a.close_native_preview();
+                    // Sélection changée entre-temps : on ferme ce qui vient d'être ouvert, mais pas
+                    // l'aperçu suivant, peut-être déjà affiché.
+                    a.preview_post(move |_| crate::preview::close_native(Some(seq)));
                     return;
                 }
                 match outcome {
-                    Ok(None) => {
+                    Preview::Native => {
                         a.preview_native.set(true);
                         a.preview_last_rect.set(rect);
                         a.ui.set_preview_kind(3);
                     }
-                    Ok(Some(img)) => {
+                    Preview::Image(img) => {
                         let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
                             &img.rgba, img.width, img.height,
                         );
                         a.ui.set_preview_image(slint::Image::from_rgba8(buf));
                         a.ui.set_preview_kind(2);
                     }
-                    Err(msg) => a.preview_message(name, &msg),
+                    Preview::Blocked => {
+                        *a.preview_blocked.borrow_mut() = Some(version);
+                        a.preview_message(name, "");
+                        a.ui.set_preview_kind(4);
+                    }
+                    Preview::Message(msg) => a.preview_message(name, &msg),
                 }
             });
         });
@@ -2626,7 +3014,9 @@ impl App {
                     .collect();
                 self.check(
                     names == ["Dossier renommé", "alpha.txt", "charlie.log", "bravo.txt"],
-                    &format!("tri par taille : du plus lourd au moins lourd, dossiers en premier ({names:?})"),
+                    &format!(
+                        "tri par taille : du plus lourd au moins lourd, dossiers en premier ({names:?})"
+                    ),
                 );
                 p.sort_by(0);
                 p.on_key("c", false, false, false);
@@ -2844,6 +3234,17 @@ impl App {
                 next(1500, dir);
             }
             21 => {
+                // Le prévisualiseur peut répondre « réussi » et laisser une page blanche.
+                if self.preview_native.get() {
+                    let colors = self
+                        .hwnd
+                        .get()
+                        .and_then(|h| fx_win::preview::displayed_colors(h, self.preview_rect()));
+                    self.check(
+                        colors.is_some_and(|n| n > 2),
+                        &format!("aperçu PDF réellement dessiné ({colors:?} couleurs)"),
+                    );
+                }
                 // Masquer le volet ferme le prévisualiseur natif.
                 self.toggle_preview();
                 self.check(!self.preview_native.get(), "volet masqué : prévisualiseur fermé");
@@ -3234,6 +3635,71 @@ impl App {
                     p.st.borrow().rename_entry.is_none(),
                     "clic lent : le premier clic (sélection) ne renomme pas",
                 );
+                // Dépôt d'un fichier par glisser-déposer, dans un dossier à part.
+                let (source, target) = (dir.join("Dépôt source"), dir.join("Dépôt cible"));
+                let _ = std::fs::create_dir(&source);
+                let _ = std::fs::create_dir(&target);
+                let _ = std::fs::write(source.join("déposé.txt"), b"x");
+                let _ = std::fs::write(target.join("présent.txt"), b"x");
+                p.navigate(target, true, Vec::new());
+                next(900, dir);
+            }
+            46 => {
+                let size = self.ui.window().size();
+                let dropped = fx_win::dragdrop::simulate_copy_drop(
+                    self.hwnd.get().unwrap_or(0),
+                    Box::new(UiDrop),
+                    &[dir.join("Dépôt source").join("déposé.txt")],
+                    size.width as i32 / 2,
+                    size.height as i32 / 2,
+                );
+                self.check(
+                    matches!(dropped, Ok(fx_win::dragdrop::EFFECT_COPY)),
+                    &format!("glisser-déposer : copie annoncée à la source ({dropped:?})"),
+                );
+                self.check(
+                    dir.join("Dépôt cible").join("déposé.txt").exists()
+                        && dir.join("Dépôt source").join("déposé.txt").exists(),
+                    "glisser-déposer : le fichier est copié quand le dépôt se termine",
+                );
+                next(900, dir);
+            }
+            47 => {
+                if self.self_test_retry(step, &dir, p.model.len() == 2) {
+                    return;
+                }
+                self.check(p.model.len() == 2, "glisser-déposer : le fichier apparaît");
+                // Ctrl droit seul (0x16) n'est pas Ctrl+V.
+                self.check(
+                    !self.on_key(0, "\u{16}", true, false, false),
+                    "Ctrl droit seul : sans effet",
+                );
+                // F5, puis un clic sur l'autre élément avant l'arrivée de la nouvelle liste.
+                p.model.update_selection(|sel, v| sel.click(v, 0, false, false));
+                p.refresh();
+                p.row_pointer(1, 0, false, false, false);
+                p.row_pointer(1, 1, false, false, false);
+                let clicked = self.selected_display_names();
+                slint::Timer::single_shot(Duration::from_millis(900), move || {
+                    with_app(|a| {
+                        let now = a.selected_display_names();
+                        a.check(
+                            clicked.len() == 1 && now == clicked,
+                            &format!("clic pendant une relecture : sélection gardée ({clicked:?}, {now:?})"),
+                        );
+                        a.self_test_step(48, dir);
+                    })
+                });
+            }
+            48 => {
+                // Emplacement qui ne répond pas : l'ancienne liste reste affichée, sans commande.
+                p.navigate(PathBuf::from(r"\\10.255.255.6\partage"), true, Vec::new());
+                self.open_context_menu(&p, false, 0, 0);
+                self.check(
+                    self.ctx_menu.borrow().is_none() && p.selected_paths().is_empty(),
+                    "chargement en cours : pas de commande sur l'ancienne liste",
+                );
+                p.cancel_loading("Chargement abandonné.".into());
                 slint::Timer::single_shot(Duration::from_millis(300), || with_app(|a| a.bench_report()));
             }
             _ => {}
@@ -3583,4 +4049,19 @@ startxref
         objects.len() + 1
     );
     out.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `wt.exe` sépare ses commandes par « ; » : un nom de dossier ne doit jamais être un argument.
+    #[test]
+    fn the_folder_is_never_part_of_the_terminal_command_line() {
+        let dir = Path::new(r"C:\Temp\a;calc.exe");
+        for command in terminal_commands(dir) {
+            assert_eq!(command.get_current_dir(), Some(dir));
+            assert!(command.get_args().all(|a| !a.to_string_lossy().contains("calc")));
+        }
+    }
 }

@@ -209,7 +209,7 @@ fn content_extent(img: &IconImage) -> u32 {
 
 /// Icône propre à l'élément `path` (lit le fichier pour `.exe`, `.ico`…).
 pub fn item_icon(path: &Path, size: u32) -> Option<IconImage> {
-    let wide = shell_path(path);
+    let wide = shell_path(path).ok()?;
     // SAFETY: chaîne terminée par un nul ; objets COM possédés ; le HBITMAP renvoyé nous
     // appartient et est supprimé après lecture.
     unsafe {
@@ -237,7 +237,7 @@ pub fn item_icon(path: &Path, size: u32) -> Option<IconImage> {
 /// dans le cache de miniatures de Windows (aucune lecture du fichier).
 pub fn thumbnail(path: &Path, size: u32, cache_only: bool) -> Option<IconImage> {
     use windows::Win32::UI::Shell::{SIIGBF_INCACHEONLY, SIIGBF_THUMBNAILONLY};
-    let wide = shell_path(path);
+    let wide = shell_path(path).ok()?;
     let mut flags = SIIGBF_THUMBNAILONLY;
     if cache_only {
         flags |= SIIGBF_INCACHEONLY;

@@ -70,6 +70,13 @@ pub fn system_prefers_dark() -> bool {
     r.0 != 0 || value == 0
 }
 
+/// Masque la fenêtre sans la détruire : les dialogues qu'elle possède restent ouverts.
+pub fn hide_window(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    // SAFETY: appel sans pointeur ; un HWND devenu invalide est refusé par Windows.
+    let _ = unsafe { ShowWindow(HWND(hwnd as *mut c_void), SW_HIDE) };
+}
+
 /// Amène la fenêtre au premier plan (et la restaure si elle est réduite). Si Windows refuse le
 /// focus, elle passe au moins devant les autres fenêtres. `true` si elle a pris le focus.
 pub fn bring_to_front(hwnd: isize) -> bool {

@@ -58,10 +58,14 @@ pub struct MenuOptions {
     pub auto_dismiss_ms: Option<u32>,
 }
 
-pub(crate) fn context_menu_for(owner: HWND, folder: &Path, items: &[PathBuf]) -> windows::core::Result<IContextMenu> {
+pub(crate) fn context_menu_for(
+    owner: HWND,
+    folder: &Path,
+    items: &[PathBuf],
+) -> windows::core::Result<IContextMenu> {
     if items.is_empty() {
         // Menu de fond de dossier (Nouveau, Coller, Propriétés…).
-        let wide = shell_path(folder);
+        let wide = shell_path(folder)?;
         // SAFETY: chaîne terminée par un nul ; objets COM possédés.
         unsafe {
             let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)?;
@@ -194,7 +198,7 @@ pub(crate) fn invoke(
     folder: &Path,
     opts: MenuOptions,
 ) -> windows::core::Result<()> {
-    let dir = shell_path(folder);
+    let dir = shell_path(folder)?;
     let info = CMINVOKECOMMANDINFOEX {
         cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
         fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,

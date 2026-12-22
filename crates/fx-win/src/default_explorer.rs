@@ -19,7 +19,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::win_e::{
-    Key, WinEError, WinEKey, WinEState, create_key, delete_tree, delete_value, set_string, unquote,
+    Key, WinEError, WinEKey, WinEState, create_key, delete_tree, delete_value, same_program, set_string,
+    unquote,
 };
 
 /// Classes dont le verbe `open` est redirigé.
@@ -115,8 +116,11 @@ impl DefaultExplorer {
             None => String::new(),
         };
         Ok(match WinEKey::read(&open, MARKER)? {
-            Some(path) => WinEState::ExplorerMev(PathBuf::from(path)),
-            None => WinEState::Other(if command.is_empty() {
+            // Commande absente : écriture interrompue, à nous de réparer ou de retirer.
+            Some(path) if command.is_empty() || same_program(&command, &path) => {
+                WinEState::ExplorerMev(PathBuf::from(path))
+            }
+            _ => WinEState::Other(if command.is_empty() {
                 format!("verbe open de {class}")
             } else {
                 command
@@ -354,6 +358,31 @@ mod tests {
                 WinEKey::open(&d.open_key("Directory"))?.is_none(),
                 "rien posé du tout"
             );
+            Ok(())
+        })();
+        d.delete_base()?;
+        result
+    }
+
+    /// Un autre programme a remplacé nos commandes sans retirer notre marqueur : elles sont à lui.
+    #[test]
+    fn commands_taken_over_later_are_left_alone() -> Result<(), Box<dyn std::error::Error>> {
+        let d = fixture("repris");
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            d.enable(Path::new(r"C:\w\explorermev.exe"))?;
+            let theirs = r#""C:\Autre\gestionnaire.exe" "%1""#;
+            let open = format!(r"{}\command", d.open_key("Directory"));
+            set_string(&create_key(&open)?, "", theirs)?;
+            let win_e = format!(
+                r"{}\CLSID\{{52205fd8-5dfb-447d-801a-d0b52f2e83e1}}\shell\opennewwindow\command",
+                d.base
+            );
+            set_string(&create_key(&win_e)?, "", theirs)?;
+            assert!(matches!(d.state()?, DefaultState::Other(_)));
+            assert!(d.disable()?, "le reste (Drive, Run) est bien retiré");
+            assert_eq!(read_default(&open).as_deref(), Some(theirs));
+            assert_eq!(read_default(&win_e).as_deref(), Some(theirs));
+            assert!(WinEKey::open(&d.open_key("Drive"))?.is_none());
             Ok(())
         })();
         d.delete_base()?;

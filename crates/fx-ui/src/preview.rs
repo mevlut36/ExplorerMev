@@ -96,31 +96,39 @@ pub fn decode_text(buf: &[u8]) -> Option<String> {
 }
 
 thread_local! {
-    /// Prévisualiseur natif affiché ; ne vit que sur le thread de l'hôte d'aperçu.
-    static NATIVE: RefCell<Option<NativePreview>> = const { RefCell::new(None) };
+    /// Prévisualiseur natif affiché et numéro de la demande ; ne vit que sur le thread de l'hôte d'aperçu.
+    static NATIVE: RefCell<Option<(u64, NativePreview)>> = const { RefCell::new(None) };
 }
 
-/// Ferme le prévisualiseur natif (thread de l'hôte d'aperçu).
-pub fn close_native() {
-    NATIVE.with_borrow_mut(|n| n.take());
+/// Ferme le prévisualiseur natif (thread de l'hôte d'aperçu) : celui de la demande `seq`, ou
+/// n'importe lequel (`None`).
+pub fn close_native(seq: Option<u64>) {
+    NATIVE.with_borrow_mut(|n| n.take_if(|(s, _)| seq.is_none_or(|q| q == *s)));
+}
+
+/// Faut-il l'accord de l'utilisateur avant de confier `path` à un prévisualiseur ? Oui pour un
+/// fichier venant d'Internet, comme dans l'Explorateur : un prévisualiseur est un lecteur de
+/// documents complet (PDF, Office), qu'un fichier piégé peut viser dès la simple sélection.
+pub fn is_blocked(path: &Path, ext: &str) -> bool {
+    fx_win::preview::handler_for(ext).is_some() && fx_win::zone::is_from_internet(path)
 }
 
 /// Ouvre un prévisualiseur natif (thread de l'hôte d'aperçu). `Ok(false)` : aucun n'est
 /// enregistré pour ce type.
-pub fn open_native(parent: isize, rect: Rect, path: &Path, ext: &str) -> Result<bool, String> {
-    close_native();
+pub fn open_native(seq: u64, parent: isize, rect: Rect, path: &Path, ext: &str) -> Result<bool, String> {
+    close_native(None);
     let Some(clsid) = fx_win::preview::handler_for(ext) else {
         return Ok(false);
     };
     let native = NativePreview::open(parent, rect, path, clsid).map_err(|e| e.message())?;
-    NATIVE.with_borrow_mut(|n| *n = Some(native));
+    NATIVE.with_borrow_mut(|n| *n = Some((seq, native)));
     Ok(true)
 }
 
 /// Suit la mise en page (thread de l'hôte d'aperçu).
 pub fn resize_native(rect: Rect) {
     NATIVE.with_borrow(|n| {
-        if let Some(n) = n {
+        if let Some((_, n)) = n {
             n.resize(rect);
         }
     });

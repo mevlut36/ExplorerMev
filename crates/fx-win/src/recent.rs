@@ -29,7 +29,7 @@ pub fn recent_dir() -> Option<PathBuf> {
 
 /// Cible d'un raccourci, sans le résoudre ni toucher à la cible.
 fn link_target(lnk: &Path) -> Option<PathBuf> {
-    let wide = crate::path::shell_path(lnk);
+    let wide = crate::path::shell_path(lnk).ok()?;
     // SAFETY: objets COM possédés ; chaîne terminée par un nul vivante pendant l'appel ; tampon
     // local de MAX_PATH unités UTF-16 dont la taille est transmise. Thread COM initialisé par
     // l'appelant.

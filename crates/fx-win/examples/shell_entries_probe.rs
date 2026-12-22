@@ -13,9 +13,16 @@ fn main() {
         return;
     };
     let background = args.iter().any(|a| a == "fond");
-    let exec = args.iter().position(|a| a == "exec").and_then(|i| args.get(i + 1)).cloned();
+    let exec = args
+        .iter()
+        .position(|a| a == "exec")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
     let t = Instant::now();
-    println!("commandes de paquets enregistrées : {}", fx_win::modern_verbs::registered().len());
+    println!(
+        "commandes de paquets enregistrées : {}",
+        fx_win::modern_verbs::registered().len()
+    );
     println!("  (lecture des manifestes : {:?})", t.elapsed());
     let host = match fx_win::shell_host::ShellHost::start("sonde") {
         Ok(h) => h,
@@ -36,8 +43,16 @@ fn main() {
         };
         let entries = fx_win::shell_entries::prepare(ctx, &folder, &items);
         let outcome = wanted.as_deref().map(|w| {
-            match entries.iter().flat_map(|e| std::iter::once(e).chain(e.children.iter())).find(|e| e.children.is_empty() && e.label.to_lowercase().contains(&w.to_lowercase())) {
-                Some(e) => format!("« {} » : {:?}", e.label, fx_win::shell_entries::invoke(e.index, 0, 0, 0)),
+            match entries
+                .iter()
+                .flat_map(|e| std::iter::once(e).chain(e.children.iter()))
+                .find(|e| e.children.is_empty() && e.label.to_lowercase().contains(&w.to_lowercase()))
+            {
+                Some(e) => format!(
+                    "« {} » : {:?}",
+                    e.label,
+                    fx_win::shell_entries::invoke(e.index, 0, 0, 0)
+                ),
                 None => format!("aucune entrée ne contient « {w} »"),
             }
         });
@@ -49,11 +64,25 @@ fn main() {
     };
     println!("{} entrées en {:?}", entries.len(), t.elapsed());
     for e in &entries {
-        let icon = e.icon.as_ref().map(|i| format!("{}x{}", i.width, i.height)).unwrap_or("—".into());
-        println!("  [{}] {} (icône {}) verbe={} moderne={}", e.index, e.label, icon, e.verb, e.modern);
+        let icon = e
+            .icon
+            .as_ref()
+            .map(|i| format!("{}x{}", i.width, i.height))
+            .unwrap_or("—".into());
+        println!(
+            "  [{}] {} (icône {}) verbe={} moderne={}",
+            e.index, e.label, icon, e.verb, e.modern
+        );
         for c in &e.children {
-            let icon = c.icon.as_ref().map(|i| format!("{}x{}", i.width, i.height)).unwrap_or("—".into());
-            println!("        [{}] {} (icône {}) verbe={}", c.index, c.label, icon, c.verb);
+            let icon = c
+                .icon
+                .as_ref()
+                .map(|i| format!("{}x{}", i.width, i.height))
+                .unwrap_or("—".into());
+            println!(
+                "        [{}] {} (icône {}) verbe={}",
+                c.index, c.label, icon, c.verb
+            );
         }
     }
     if let Some(o) = outcome {

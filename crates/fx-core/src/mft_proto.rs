@@ -17,7 +17,11 @@ const END_ENUM: u8 = 3;
 const CHANGES: u8 = 4;
 const ERROR: u8 = 5;
 
-/// Enregistrement de la MFT ou du journal.
+/// `USN_REASON_FILE_DELETE` : l'enregistrement n'existe plus.
+pub const FILE_DELETE: u32 = 0x0000_0200;
+
+/// Enregistrement de la MFT ou du journal. Une suppression ne porte que son numéro (`frn`) : ni
+/// nom, ni parent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rec {
     pub frn: u64,
@@ -160,7 +164,7 @@ impl Cursor<'_> {
             let attributes = self.u32()?;
             let reason = self.u32()?;
             let len = self.u16()? as usize;
-            if len == 0 || len > MAX_NAME {
+            if (len == 0 && reason & FILE_DELETE == 0) || len > MAX_NAME {
                 return Err(bad("nom"));
             }
             let raw = self.take(len * 2)?;
@@ -263,7 +267,13 @@ mod tests {
             Frame::Changes {
                 letter: 'C',
                 next_usn: 2000,
-                records: vec![rec(42, "nouveau")],
+                records: vec![
+                    rec(42, "nouveau"),
+                    Rec {
+                        reason: FILE_DELETE,
+                        ..rec(43, "")
+                    },
+                ],
             },
             Frame::Error {
                 letter: 'D',
@@ -308,6 +318,16 @@ mod tests {
         b[6..10].copy_from_slice(&1_000_000u32.to_le_bytes());
         assert!(read_frame(&mut b.as_slice()).is_err());
         assert!(read_frame(&mut &buf[..buf.len() - 1]).is_err());
+        // Sans nom, seule une suppression est admise.
+        let mut b = Vec::new();
+        write_frame(
+            &mut b,
+            &Frame::Records {
+                letter: 'C',
+                records: vec![rec(40, "")],
+            },
+        )?;
+        assert!(read_frame(&mut b.as_slice()).is_err());
         Ok(())
     }
 }

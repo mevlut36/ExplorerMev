@@ -79,7 +79,11 @@ pub fn local_date(ft: i64) -> Option<(i32, u32, u32)> {
         FileTimeToSystemTime(&ft, &mut utc).ok()?;
         SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
     }
-    Some((i32::from(local.wYear), u32::from(local.wMonth), u32::from(local.wDay)))
+    Some((
+        i32::from(local.wYear),
+        u32::from(local.wMonth),
+        u32::from(local.wDay),
+    ))
 }
 
 /// Jour local d'aujourd'hui (voir [`local_date`]).

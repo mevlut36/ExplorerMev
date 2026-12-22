@@ -624,6 +624,22 @@ fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("index invalide : {what}"))
 }
 
+/// Lit `n` octets. La mémoire est réservée au fur et à mesure : une taille mensongère dans un
+/// fichier abîmé échoue à la fin du fichier, sans demander des gigaoctets.
+fn read_vec(r: &mut impl Read, n: usize) -> io::Result<Vec<u8>> {
+    const STEP: usize = 16 << 20;
+    let mut v = Vec::new();
+    while v.len() < n {
+        let at = v.len();
+        let step = STEP.min(n - at);
+        v.try_reserve_exact(step)
+            .map_err(|_| bad("mémoire insuffisante"))?;
+        v.resize(at + step, 0);
+        r.read_exact(&mut v[at..])?;
+    }
+    Ok(v)
+}
+
 impl VolumeIndex {
     /// Compacte l'index puis l'écrit : en-tête, éléments, noms.
     pub fn write_to(&mut self, w: &mut impl Write) -> io::Result<()> {
@@ -667,10 +683,8 @@ impl VolumeIndex {
         if n > 200_000_000 || names_len > 4_000_000_000 {
             return Err(bad("taille"));
         }
-        let mut raw = vec![0u8; n * 16];
-        r.read_exact(&mut raw)?;
-        let mut names = vec![0u8; names_len];
-        r.read_exact(&mut names)?;
+        let raw = read_vec(r, n * 16)?;
+        let names = read_vec(r, names_len)?;
         let mut ix = VolumeIndex::new(letter);
         ix.meta = IndexMeta {
             serial,
@@ -711,6 +725,11 @@ impl VolumeIndex {
             .map(|it| it.rec as usize)
             .max()
             .map_or(0, |m| m + 1);
+        // Table indexée par numéro d'enregistrement : un numéro sans rapport avec le nombre
+        // d'éléments trahit un fichier abîmé (4 octets par numéro possible).
+        if max_rec > n.saturating_mul(32).max(16 << 20) {
+            return Err(bad("numéro d'enregistrement"));
+        }
         ix.by_rec = vec![NONE; max_rec];
         for (i, it) in ix.items.iter().enumerate() {
             ix.by_rec[it.rec as usize] = i as u32;
@@ -829,6 +848,13 @@ mod tests {
         let items_at = 8 + 4 + 4 + 1 + 8 + 8 + 4 + 4;
         bad[items_at + 8] = 0xFF; // décalage du premier nom
         assert!(VolumeIndex::read_from(&mut bad.as_slice()).is_err());
+        // Tailles mensongères : refusées sans réserver la mémoire annoncée.
+        let mut huge = buf.clone();
+        huge[items_at - 8..items_at - 4].copy_from_slice(&199_999_999u32.to_le_bytes());
+        assert!(VolumeIndex::read_from(&mut huge.as_slice()).is_err());
+        let mut far = buf.clone();
+        far[items_at..items_at + 4].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+        assert!(VolumeIndex::read_from(&mut far.as_slice()).is_err());
         ix.compact();
         assert_eq!(names(&ix, "renommé"), ["renommé.txt"]);
         Ok(())

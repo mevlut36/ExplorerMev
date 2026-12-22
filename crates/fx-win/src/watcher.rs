@@ -1,8 +1,14 @@
 //! Surveillance d'un dossier par `ReadDirectoryChangesW` (E/S asynchrone), avec regroupement
 //! des événements. Un thread par dossier surveillé ; arrêt propre par `CancelIoEx`.
+//!
+//! Détruire un [`Watcher`] n'attend pas son thread : le récepteur peut être en train de lire un
+//! partage réseau qui ne répond plus, et la destruction a lieu sur le thread d'interface.
 
 use std::mem::offset_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -40,17 +46,43 @@ pub enum DirChange {
     Gone,
 }
 
-/// Surveillance active ; s'arrête à la destruction.
+/// Demande d'arrêt, partagée entre le [`Watcher`] et son thread (le dernier des deux la libère).
+struct Stop {
+    event: OwnedHandle,
+    asked: AtomicBool,
+}
+
+// SAFETY: un événement noyau peut être signalé et attendu depuis plusieurs threads à la fois.
+unsafe impl Sync for Stop {}
+
+impl Stop {
+    fn asked(&self) -> bool {
+        self.asked.load(Ordering::Acquire)
+    }
+}
+
+/// Surveillance active ; s'arrête à la destruction, sans attendre (aucun nouveau lot n'est livré
+/// ensuite ; celui qui est en cours de livraison se termine).
 pub struct Watcher {
-    stop: OwnedHandle,
+    stop: Arc<Stop>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        // SAFETY: événement possédé par `self`, vivant jusqu'à la fin de cette fonction.
-        let _ = unsafe { SetEvent(self.stop.0) };
-        if let Some(t) = self.thread.take() {
+        self.stop.asked.store(true, Ordering::Release);
+        // SAFETY: événement vivant : `self` en partage la propriété.
+        let _ = unsafe { SetEvent(self.stop.event.0) };
+    }
+}
+
+impl Watcher {
+    /// Arrête la surveillance et attend la fin de son thread : le dossier n'est alors plus ouvert.
+    /// Jamais depuis le thread d'interface.
+    pub fn stop_and_wait(mut self) {
+        let thread = self.thread.take();
+        drop(self);
+        if let Some(t) = thread {
             let _ = t.join();
         }
     }
@@ -104,9 +136,12 @@ fn start(
     }?);
     // SAFETY: événements sans nom, possédés.
     let io_event = OwnedHandle(unsafe { CreateEventW(None, true, false, PCWSTR::null()) }?);
-    // SAFETY: idem.
-    let stop = OwnedHandle(unsafe { CreateEventW(None, true, false, PCWSTR::null()) }?);
-    let stop_raw = stop.0.0 as isize;
+    let stop = Arc::new(Stop {
+        // SAFETY: idem.
+        event: OwnedHandle(unsafe { CreateEventW(None, true, false, PCWSTR::null()) }?),
+        asked: AtomicBool::new(false),
+    });
+    let shared = stop.clone();
     let thread = std::thread::Builder::new()
         .name(
             if mode == Mode::Tree {
@@ -117,8 +152,15 @@ fn start(
             .into(),
         )
         .spawn(move || {
-            let stop = HANDLE(stop_raw as *mut _);
-            run(&dir, &io_event, stop, mode, &mut on_batch);
+            // Un récepteur qui panique arrête la surveillance, mais ne déroule jamais `run` : une
+            // E/S y écrit peut-être encore dans son tampon.
+            let mut deliver = |batch: Vec<DirChange>| {
+                if shared.asked() {
+                    return false;
+                }
+                catch_unwind(AssertUnwindSafe(|| on_batch(batch))).is_ok()
+            };
+            run(&dir, &io_event, shared.event.0, mode, &mut deliver);
         })
         .map_err(|e| {
             ListError::Other(windows::core::Error::new(
@@ -151,7 +193,8 @@ fn run(
     io_event: &OwnedHandle,
     stop: HANDLE,
     mode: Mode,
-    on_batch: &mut dyn FnMut(Vec<DirChange>),
+    // Livre un lot ; `false` : il faut s'arrêter.
+    on_batch: &mut dyn FnMut(Vec<DirChange>) -> bool,
 ) {
     let (subtree, filter, size) = match mode {
         Mode::Dir => (false, FILTER, 64 * 1024),
@@ -188,7 +231,8 @@ fn run(
             // pilotes réseau ou virtuels) : le dossier n'est pas « disparu ». On renonce à le
             // surveiller en silence : un événement `Gone` provoquerait un rechargement, qui
             // relancerait une surveillance, qui échouerait à nouveau, sans fin.
-            if e.code() == ERROR_INVALID_FUNCTION.to_hresult() || e.code() == ERROR_NOT_SUPPORTED.to_hresult() {
+            if e.code() == ERROR_INVALID_FUNCTION.to_hresult() || e.code() == ERROR_NOT_SUPPORTED.to_hresult()
+            {
                 return;
             }
             pending.push(DirChange::Gone);
@@ -208,9 +252,10 @@ fn run(
             // SAFETY: deux handles d'événement valides.
             let w = unsafe { WaitForMultipleObjects(&[io_event.0, stop], false, timeout) };
             if w == WAIT_TIMEOUT {
-                on_batch(std::mem::take(&mut pending));
                 first_at = None;
-                continue;
+                if on_batch(std::mem::take(&mut pending)) {
+                    continue;
+                }
             }
             if w != WAIT_OBJECT_0 {
                 // Arrêt demandé (ou attente en échec) : on annule l'E/S et on attend sa fin

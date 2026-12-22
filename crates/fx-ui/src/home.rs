@@ -55,7 +55,10 @@ pub fn is_virtual(path: &Path) -> bool {
 pub fn is_drive_root(path: &Path) -> bool {
     let s = path.to_string_lossy();
     let b = s.as_bytes();
-    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && s[2..].chars().all(|c| c == '\\' || c == '/')
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && s[2..].chars().all(|c| c == '\\' || c == '/')
 }
 
 /// Un élément affiché (carte ou ligne récente).
@@ -221,7 +224,7 @@ pub fn collect(nav: Vec<(String, PathBuf)>, favorites: Vec<PathBuf>, px: u32) ->
             // Dossiers connus et lecteurs : leur propre icône (Documents, disque…). Pas pour
             // WSL : demander l'icône d'une distribution démarrerait sa machine virtuelle.
             icon: if fx_core::wsl::is_root(path.parent().unwrap_or(&path))
-                || path.to_string_lossy().to_lowercase().starts_with(r"\wsl")
+                || path.to_string_lossy().to_lowercase().starts_with(r"\\wsl")
             {
                 icon_of(&path, true)
             } else {
@@ -300,12 +303,14 @@ pub fn collect_drives(labels: &HashMap<PathBuf, String>, px: u32) -> Vec<Entry> 
         .map(|(path, _kind)| {
             let (tx, rx) = std::sync::mpsc::channel();
             let p = path.clone();
-            let _ = std::thread::Builder::new().name("fx-drive-probe".into()).spawn(move || {
-                let _com = fx_win::com::ComApartment::sta().ok();
-                let space = fx_win::shell::disk_space(&p);
-                let icon = fx_win::icons::item_icon(&p, px);
-                let _ = tx.send((space, icon));
-            });
+            let _ = std::thread::Builder::new()
+                .name("fx-drive-probe".into())
+                .spawn(move || {
+                    let _com = fx_win::com::ComApartment::sta().ok();
+                    let space = fx_win::shell::disk_space(&p);
+                    let icon = fx_win::icons::item_icon(&p, px);
+                    let _ = tx.send((space, icon));
+                });
             (path, rx)
         })
         .collect();
@@ -405,7 +410,11 @@ mod tests {
         let drives: Vec<Entry> = (0..5).map(|i| entry(&format!("{i}:"))).collect();
         let kinds: Vec<i32> = drive_lines(&drives, 2).iter().map(|l| l.kind).collect();
         assert_eq!(kinds, [0, 1, 1, 1]);
-        assert_eq!(drive_lines(&drives, 0).len(), 1 + 5, "colonnes nulles : une carte par rangée");
+        assert_eq!(
+            drive_lines(&drives, 0).len(),
+            1 + 5,
+            "colonnes nulles : une carte par rangée"
+        );
         let empty: Vec<i32> = drive_lines(&[], 3).iter().map(|l| l.kind).collect();
         assert_eq!(empty, [0, 3]);
     }

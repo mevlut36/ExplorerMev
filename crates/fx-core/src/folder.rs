@@ -210,7 +210,9 @@ impl Folder {
     }
 
     /// Nouveau dossier : `self` moins les entrées dont le nom est dans `removed`, plus `added`
-    /// (nom, entrée, libellé de type). Renvoie aussi, pour chaque ancien index, le nouveau.
+    /// (nom, entrée, libellé de type). Renvoie aussi, pour chaque ancien index, le nouveau. Une
+    /// entrée retirée puis ajoutée sous le même nom (fichier modifié) suit son nouvel index : la
+    /// sélection reste sur elle.
     pub fn with_changes(
         &self,
         removed: &std::collections::HashSet<Vec<u16>>,
@@ -219,9 +221,18 @@ impl Folder {
         let mut out = Folder::with_capacity(self.path.clone(), self.len() + added.len());
         out.types = self.types.clone();
         let mut map = Vec::with_capacity(self.len());
+        let mut replaced: Vec<(usize, u32)> = Vec::new();
+        let again: std::collections::HashMap<&[u16], u32> = added
+            .iter()
+            .zip(0u32..)
+            .map(|((raw, _), i)| (raw.name, i))
+            .collect();
         for e in &self.entries {
             let name = self.name_of(e);
             if removed.contains(name) {
+                if let Some(&i) = again.get(name) {
+                    replaced.push((map.len(), i));
+                }
                 map.push(None);
             } else {
                 map.push(Some(out.entries.len() as u32));
@@ -235,6 +246,10 @@ impl Folder {
                 };
                 out.push(&raw, e.type_id);
             }
+        }
+        let kept = out.entries.len() as u32;
+        for (old, i) in replaced {
+            map[old] = Some(kept + i);
         }
         for (raw, label) in added {
             let t = out.intern_type(label.clone());
@@ -336,7 +351,11 @@ mod tests {
         let mut c2 = raw(&c, 0);
         c2.size = 99;
         let (g, map) = f.with_changes(&removed, &[(c2, Arc::from("Texte"))]);
-        assert_eq!(map, vec![None, Some(0), None]);
+        assert_eq!(
+            map,
+            vec![None, Some(0), Some(1)],
+            "« c », modifié, garde son identité"
+        );
         assert_eq!(g.len(), 2);
         assert_eq!(g.name(1), &c[..]);
         assert_eq!(g.entry(1).map(|e| e.size), Some(99));

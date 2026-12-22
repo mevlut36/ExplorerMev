@@ -16,7 +16,7 @@ use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, GetSecurity
 use windows::Win32::Security::{
     AccessCheck, DACL_SECURITY_INFORMATION, DuplicateToken, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
     GetTokenInformation, MapGenericMask, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PSECURITY_DESCRIPTOR,
-    SecurityImpersonation, TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TOKEN_QUERY,
+    SecurityIdentification, TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TOKEN_QUERY,
     TokenElevationType, TokenElevationTypeFull, TokenLinkedToken,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -26,6 +26,34 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::HSTRING;
 
 use crate::handle::OwnedHandle;
+
+/// Un programme sans droits d'administration peut-il remplacer `file`, ou l'un des dossiers qui y
+/// mènent ? Sert à prévenir avant de lancer ce fichier avec élévation. Rien n'est modifié : les
+/// droits sont seulement demandés à l'ouverture. Dans un processus élevé, tout est modifiable.
+pub fn is_replaceable(file: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_ADD_FILE, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_DATA, WRITE_DAC,
+        WRITE_OWNER,
+    };
+    let granted = |path: &Path, right: u32| {
+        let opened = std::fs::OpenOptions::new()
+            .access_mode(right)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path);
+        // Seul un refus d'accès prouve que le droit manque (« déjà utilisé » vaut accord).
+        !matches!(opened, Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
+    };
+    let any = |path: &Path, rights: &[u32]| rights.iter().any(|&r| granted(path, r));
+    let own = [DELETE.0, WRITE_DAC.0, WRITE_OWNER.0];
+    any(file, &own)
+        || granted(file, FILE_WRITE_DATA.0)
+        || file.parent().is_some_and(|d| granted(d, FILE_ADD_FILE.0))
+        || file
+            .ancestors()
+            .skip(1)
+            .any(|d| granted(d, FILE_DELETE_CHILD.0) || (d.parent().is_some() && any(d, &own)))
+}
 
 /// Descripteur de sécurité alloué par le système (libéré par `LocalFree`).
 pub struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
@@ -81,10 +109,13 @@ fn process_token() -> io::Result<OwnedHandle> {
     Ok(OwnedHandle(t))
 }
 
+/// Copie de `token` utilisable par `AccessCheck`. Niveau *identification* : il suffit au contrôle,
+/// et Windows ne donne le jeton lié qu'à ce niveau à un processus sans privilège `SeTcb` (demander
+/// `SecurityImpersonation` échoue avec `ERROR_BAD_IMPERSONATION_LEVEL`).
 fn impersonation(token: HANDLE) -> io::Result<OwnedHandle> {
     let mut dup = HANDLE::default();
     // SAFETY: jeton valide ; copie possédée.
-    unsafe { DuplicateToken(token, SecurityImpersonation, &mut dup) }?;
+    unsafe { DuplicateToken(token, SecurityIdentification, &mut dup) }?;
     Ok(OwnedHandle(dup))
 }
 
@@ -116,7 +147,13 @@ impl ListChecker {
         if kind != TokenElevationTypeFull {
             return Self::current();
         }
+        Self::linked(&t)
+    }
+
+    /// Jeton lié à `t` (l'autre moitié d'un compte administrateur sous UAC).
+    fn linked(t: &OwnedHandle) -> io::Result<Self> {
         let mut linked = TOKEN_LINKED_TOKEN::default();
+        let mut len = 0u32;
         // SAFETY: tampon local de taille transmise ; le jeton lié reçu est possédé.
         unsafe {
             GetTokenInformation(
@@ -169,6 +206,34 @@ impl ListChecker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sur un compte administrateur sous UAC, le jeton lié n'est fourni qu'au niveau
+    /// identification : la copie et `AccessCheck` doivent s'en contenter.
+    #[test]
+    fn linked_token_can_be_checked() -> Result<(), Box<dyn std::error::Error>> {
+        let t = process_token()?;
+        // Sans jeton lié (compte standard, UAC désactivé), il n'y a rien à vérifier.
+        let mut raw = TOKEN_LINKED_TOKEN::default();
+        let mut len = 0u32;
+        // SAFETY: tampon local de taille transmise ; le jeton reçu est possédé puis fermé.
+        let has_link = unsafe {
+            GetTokenInformation(
+                t.0,
+                TokenLinkedToken,
+                Some((&mut raw as *mut TOKEN_LINKED_TOKEN).cast()),
+                size_of::<TOKEN_LINKED_TOKEN>() as u32,
+                &mut len,
+            )
+        }
+        .is_ok();
+        if has_link {
+            drop(OwnedHandle(raw.LinkedToken));
+            let checker = ListChecker::linked(&t)?;
+            let windows = std::env::var_os("SystemRoot").ok_or("SystemRoot")?;
+            assert!(checker.can_list(&SecurityDescriptor::of_path(Path::new(&windows))?));
+        }
+        Ok(())
+    }
 
     #[test]
     fn listable_and_denied_directories() -> Result<(), Box<dyn std::error::Error>> {

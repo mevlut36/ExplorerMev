@@ -72,16 +72,19 @@ fn to_events(dir: &Path, changes: Vec<DirChange>) -> Vec<FsEvent> {
             order.push(name);
         }
     }
-    order
-        .into_iter()
-        .map(|name| {
-            let alive = last.get(&name).copied().unwrap_or(false);
-            match alive.then(|| stat_entry(dir, &name)).flatten() {
-                Some(e) => FsEvent::Upsert(owned(e)),
-                None => FsEvent::Remove(name),
-            }
-        })
-        .collect()
+    let mut events = Vec::with_capacity(order.len());
+    for name in order {
+        let alive = last.get(&name).copied().unwrap_or(false);
+        events.push(match alive.then(|| stat_entry(dir, &name)).flatten() {
+            Some(e) => FsEvent::Upsert(owned(e)),
+            // Signalé présent mais introuvable : supprimé depuis, ou alors c'est le dossier
+            // lui-même qui a été renommé ou déplacé. Ses fichiers existent toujours : relire
+            // l'emplacement (et dire qu'il n'existe plus) plutôt que les faire disparaître un à un.
+            None if alive && !fx_win::path::exists(dir) => return vec![FsEvent::Reload],
+            None => FsEvent::Remove(name),
+        });
+    }
+    events
 }
 
 impl DirSource for WinSource {
@@ -197,6 +200,15 @@ mod tests {
         assert_eq!(ev[2], FsEvent::Remove(w("ancien")));
         assert_eq!(
             to_events(dir.path(), vec![DirChange::Overflow]),
+            vec![FsEvent::Reload]
+        );
+        // Dossier surveillé renommé entre-temps : ses fichiers ne sont pas « supprimés ».
+        let sub = dir.path().join("sous");
+        assert_eq!(
+            to_events(
+                &sub,
+                vec![DirChange::Modified(w("un.txt")), DirChange::Added(w("deux.txt"))]
+            ),
             vec![FsEvent::Reload]
         );
         Ok(())

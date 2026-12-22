@@ -56,18 +56,23 @@ pub fn type_name(file_name: &[u16], is_dir: bool) -> Option<String> {
 /// Ouvre `path` avec l'action par défaut (comme un double-clic dans l'Explorateur).
 ///
 /// `owner` : HWND de la fenêtre parente des éventuelles boîtes de dialogue du Shell.
+///
+/// Le programme démarre dans le dossier de l'élément, comme depuis l'Explorateur (un raccourci
+/// garde le dossier qu'il définit lui-même).
 pub fn open(path: &Path, owner: Option<isize>) -> windows::core::Result<()> {
-    let file = crate::path::shell_path(path);
+    let file = crate::path::shell_path(path)?;
+    let dir = path.parent().and_then(|p| crate::path::shell_path(p).ok());
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC,
         hwnd: HWND(owner.unwrap_or(0) as *mut c_void),
         lpFile: PCWSTR(file.as_ptr()),
+        lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    // SAFETY: `info` est initialisée avec sa taille ; `file` (pointé par lpFile) vit jusqu'au
-    // retour de l'appel, synchrone grâce à SEE_MASK_NOASYNC.
+    // SAFETY: `info` est initialisée avec sa taille ; `file` et `dir` (pointés par lpFile et
+    // lpDirectory) vivent jusqu'au retour de l'appel, synchrone grâce à SEE_MASK_NOASYNC.
     unsafe { ShellExecuteExW(&mut info) }
 }
 
@@ -155,7 +160,10 @@ pub fn is_local_path(path: &Path) -> bool {
     }
     let letter = b[0].to_ascii_uppercase();
     logical_drives().into_iter().any(|(root, kind)| {
-        root.to_string_lossy().as_bytes().first().is_some_and(|c| c.to_ascii_uppercase() == letter)
+        root.to_string_lossy()
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.to_ascii_uppercase() == letter)
             && matches!(kind, DriveKind::Fixed | DriveKind::Removable)
     })
 }
@@ -265,7 +273,7 @@ pub fn show_properties(paths: &[PathBuf], owner: isize) -> windows::core::Result
     match paths {
         [] => Ok(()),
         [single] => {
-            let wide = crate::path::shell_path(single);
+            let wide = crate::path::shell_path(single)?;
             // SAFETY: chaîne terminée par un nul vivante pendant l'appel.
             let ok = unsafe {
                 SHObjectProperties(
@@ -312,7 +320,7 @@ pub fn fixed_ntfs_volumes() -> Vec<char> {
         // SAFETY: chaîne terminée par un nul ; tampon local de taille transmise.
         let ok =
             unsafe { GetVolumeInformationW(PCWSTR(root.as_ptr()), None, None, None, None, Some(&mut fs)) };
-        if ok.is_ok() && String::from_utf16_lossy(&fs).trim_end_matches(' ') == "NTFS" {
+        if ok.is_ok() && String::from_utf16_lossy(&fs).trim_end_matches('\0') == "NTFS" {
             out.push(letter);
         }
     }
@@ -329,10 +337,12 @@ pub fn fixed_ntfs_volumes() -> Vec<char> {
 pub fn link_folder_target(lnk: &Path) -> Option<PathBuf> {
     use windows::Win32::Foundation::MAX_PATH;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
-    use windows::Win32::UI::Shell::{IShellLinkW, SLR_NO_UI, SLR_NOSEARCH, SLR_NOTRACK, SLR_NOUPDATE, ShellLink};
+    use windows::Win32::UI::Shell::{
+        IShellLinkW, SLR_NO_UI, SLR_NOSEARCH, SLR_NOTRACK, SLR_NOUPDATE, ShellLink,
+    };
     use windows::core::Interface;
 
-    let wide = crate::path::shell_path(lnk);
+    let wide = crate::path::shell_path(lnk).ok()?;
     // SAFETY: objets COM possédés ; chaîne terminée par un nul vivante pendant l'appel ; tampon
     // local de MAX_PATH unités UTF-16 dont la taille est transmise.
     let target = unsafe {

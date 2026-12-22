@@ -19,21 +19,22 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
-    ECF_HASSUBCOMMANDS, ECS_DISABLED, ECS_HIDDEN, ExtractIconExW, IContextMenu, IContextMenu3, IExplorerCommand,
-    IShellItemArray, SHCreateShellItemArrayFromIDLists,
+    ECF_HASSUBCOMMANDS, ECS_DISABLED, ECS_HIDDEN, ExtractIconExW, IContextMenu, IContextMenu3,
+    IExplorerCommand, IShellItemArray, SHCreateShellItemArrayFromIDLists,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyIcon, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, HICON, HMENU, MENUITEMINFOW,
-    MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
-    MIIM_STRING, MIIM_SUBMENU, WM_INITMENUPOPUP,
+    CreatePopupMenu, DestroyIcon, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, HICON, HMENU,
+    MENUITEMINFOW, MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID,
+    MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, WM_INITMENUPOPUP,
 };
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::context_menu::{ID_FIRST, ID_LAST, MenuOptions, context_menu_for, invoke as invoke_classic, query, verb_of};
+use crate::context_menu::{
+    ID_FIRST, ID_LAST, MenuOptions, context_menu_for, invoke as invoke_classic, query, verb_of,
+};
 use crate::icons::{IconImage, hicon_to_image, menu_bitmap_image};
 use crate::pidl::Pidl;
 use crate::shell_host::HostCtx;
-
 
 /// Entrée proposée à l'interface.
 #[derive(Clone, Debug)]
@@ -78,7 +79,7 @@ impl Drop for Session {
 }
 
 thread_local! {
-    static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+    static SESSION: RefCell<Option<std::rc::Rc<Session>>> = const { RefCell::new(None) };
     /// Commandes de paquets déjà activées (par CLSID), réutilisées d'un menu à l'autre.
     static COMMANDS: RefCell<HashMap<u128, IExplorerCommand>> = RefCell::new(HashMap::new());
 }
@@ -234,7 +235,13 @@ fn icon_from_ref(reference: &str) -> Option<IconImage> {
     // SAFETY: chaîne terminée par un nul ; deux HICON locaux reçoivent au plus une icône chacun,
     // que nous détruisons (`hicon_to_image` détruit la grande, `DestroyIcon` la petite).
     unsafe {
-        let n = ExtractIconExW(PCWSTR(wide.as_ptr()), index, Some(&mut large), Some(&mut small), 1);
+        let n = ExtractIconExW(
+            PCWSTR(wide.as_ptr()),
+            index,
+            Some(&mut large),
+            Some(&mut small),
+            1,
+        );
         if n == 0 || n == u32::MAX {
             return None;
         }
@@ -276,7 +283,9 @@ fn modern_entries(
         .map(|p| {
             (
                 p.is_dir(),
-                p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
             )
         })
         .collect();
@@ -328,7 +337,10 @@ fn modern_entries(
         if title.is_empty() {
             continue;
         }
-        let icon = icon.ok().filter(|s| !s.is_empty()).and_then(|s| icon_from_ref(&s));
+        let icon = icon
+            .ok()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| icon_from_ref(&s));
         out.push((cmd, title, icon, reg.id.clone()));
     }
     out
@@ -399,7 +411,14 @@ fn is_sevenzip(label: &str) -> bool {
 fn submenu_commands(menu: &IContextMenu, sub: HMENU, pos: u32) -> Vec<MenuEntry> {
     if let Ok(m3) = windows::core::Interface::cast::<IContextMenu3>(menu) {
         // SAFETY: relais du message que la boucle de menu enverrait à l'ouverture du sous-menu.
-        let _ = unsafe { m3.HandleMenuMsg2(WM_INITMENUPOPUP, WPARAM(sub.0 as usize), LPARAM(pos as isize), None) };
+        let _ = unsafe {
+            m3.HandleMenuMsg2(
+                WM_INITMENUPOPUP,
+                WPARAM(sub.0 as usize),
+                LPARAM(pos as isize),
+                None,
+            )
+        };
     }
     // SAFETY: HMENU valide.
     let n = unsafe { GetMenuItemCount(Some(sub)) }.max(0) as u32;
@@ -493,8 +512,12 @@ pub fn prepare(ctx: &HostCtx, folder: &Path, items: &[PathBuf]) -> Vec<ShellEntr
                 // pas être évincée par la limite d'entrées.
                 if !background {
                     for pos in 0..n {
-                        let Some(e) = read_menu_entry(hmenu, pos) else { continue };
-                        let Some(sub) = e.submenu.filter(|_| is_sevenzip(&e.label)) else { continue };
+                        let Some(e) = read_menu_entry(hmenu, pos) else {
+                            continue;
+                        };
+                        let Some(sub) = e.submenu.filter(|_| is_sevenzip(&e.label)) else {
+                            continue;
+                        };
                         let commands = submenu_commands(&menu, sub, pos);
                         if commands.is_empty() {
                             continue;
@@ -554,34 +577,37 @@ pub fn prepare(ctx: &HostCtx, folder: &Path, items: &[PathBuf]) -> Vec<ShellEntr
             session.classic = Some((menu, hmenu));
         }
     }
-    SESSION.with_borrow_mut(|s| *s = Some(session));
+    SESSION.with_borrow_mut(|s| *s = Some(std::rc::Rc::new(session)));
     entries
 }
 
 /// Exécute l'entrée `index` de la dernière session préparée sur ce thread. `owner` : fenêtre
 /// principale (propriétaire des dialogues) ; (`x`, `y`) : position écran du clic.
 pub fn invoke(index: u32, owner: isize, x: i32, y: i32) -> Result<(), String> {
-    SESSION.with_borrow(|s| {
-        let session = s.as_ref().ok_or("le menu n'est plus disponible")?;
-        match session.slots.get(index as usize).ok_or("entrée inconnue")? {
-            Slot::Group => Err("ce n'est pas une commande".to_string()),
-            Slot::Modern(i) => {
-                let cmd = session.modern.get(*i).ok_or("commande inconnue")?;
-                // SAFETY: objet COM de la session, sur son thread d'origine ; tableau valide.
-                unsafe { cmd.Invoke(session.items.as_ref(), None) }.map_err(|e| e.message())
-            }
-            Slot::Classic(offset) => {
-                let (menu, _) = session.classic.as_ref().ok_or("menu indisponible")?;
-                let opts = MenuOptions {
-                    x,
-                    y,
-                    owner,
-                    auto_dismiss_ms: None,
-                };
-                invoke_classic(menu, *offset, HWND(owner as *mut _), &session.folder, opts).map_err(|e| e.message())
-            }
+    // Copie de la référence : une extension qui affiche une boîte de dialogue traite les messages
+    // de ce thread, et le menu suivant peut y être préparé pendant ce temps.
+    let session = SESSION
+        .with_borrow(|s| s.clone())
+        .ok_or("le menu n'est plus disponible")?;
+    match session.slots.get(index as usize).ok_or("entrée inconnue")? {
+        Slot::Group => Err("ce n'est pas une commande".to_string()),
+        Slot::Modern(i) => {
+            let cmd = session.modern.get(*i).ok_or("commande inconnue")?;
+            // SAFETY: objet COM de la session, sur son thread d'origine ; tableau valide.
+            unsafe { cmd.Invoke(session.items.as_ref(), None) }.map_err(|e| e.message())
         }
-    })
+        Slot::Classic(offset) => {
+            let (menu, _) = session.classic.as_ref().ok_or("menu indisponible")?;
+            let opts = MenuOptions {
+                x,
+                y,
+                owner,
+                auto_dismiss_ms: None,
+            };
+            invoke_classic(menu, *offset, HWND(owner as *mut _), &session.folder, opts)
+                .map_err(|e| e.message())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -610,18 +636,28 @@ mod tests {
         assert_eq!(split_icon_ref(r"C:\a\Code.exe,0"), (r"C:\a\Code.exe", 0));
         assert_eq!(split_icon_ref(r#""C:\a b\x.dll",-12"#), (r"C:\a b\x.dll", -12));
         assert_eq!(split_icon_ref(r"C:\a\icône.ico"), (r"C:\a\icône.ico", 0));
-        assert_eq!(split_icon_ref(r"C:\a,b\x.ico"), (r"C:\a,b\x.ico", 0), "virgule dans le chemin, pas un indice");
+        assert_eq!(
+            split_icon_ref(r"C:\a,b\x.ico"),
+            (r"C:\a,b\x.ico", 0),
+            "virgule dans le chemin, pas un indice"
+        );
         assert!(icon_from_ref("@{pkg?ms-resource://x}").is_none());
     }
 
     #[test]
     fn same_extension_in_two_languages_is_one_command() {
-        assert!(same_command("Unlock with File Locksmith", "Déverrouiller avec File Locksmith"));
+        assert!(same_command(
+            "Unlock with File Locksmith",
+            "Déverrouiller avec File Locksmith"
+        ));
         assert!(same_command("Déplacer vers OneDrive", "Déplacer vers OneDrive"));
         // Des mots courants ne suffisent pas à confondre deux commandes.
         assert!(!same_command("Ouvrir avec Visual Studio", "Ouvrir avec Code"));
         assert!(!same_command("Open Git Bash here", "Open Git GUI here"));
-        assert!(!same_command("Analyser avec TreeSize Free", "Analyser avec Microsoft Defender"));
+        assert!(!same_command(
+            "Analyser avec TreeSize Free",
+            "Analyser avec Microsoft Defender"
+        ));
     }
 
     #[test]
@@ -650,4 +686,3 @@ mod tests {
         assert!(HIDDEN_VERBS.iter().all(|v| *v == v.to_lowercase()));
     }
 }
-

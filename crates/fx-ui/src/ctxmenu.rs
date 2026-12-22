@@ -30,6 +30,10 @@ pub enum Action {
     Refresh,
     ToggleView,
     SelectAll,
+    /// Annuler la dernière opération sur les fichiers (Ctrl+Z).
+    Undo,
+    /// Rétablir la dernière opération annulée (Ctrl+R).
+    Redo,
     /// Retour du sous-menu d'une extension (7-Zip) au menu principal.
     Back,
     /// Menu natif de Windows (extensions tierces comprises).
@@ -37,7 +41,7 @@ pub enum Action {
 }
 
 impl Action {
-    const ALL: [Action; 19] = [
+    const ALL: [Action; 21] = [
         Action::Open,
         Action::OpenNewTab,
         Action::Cut,
@@ -55,6 +59,8 @@ impl Action {
         Action::Refresh,
         Action::ToggleView,
         Action::SelectAll,
+        Action::Undo,
+        Action::Redo,
         Action::Back,
         Action::More,
     ];
@@ -104,6 +110,9 @@ pub struct Context {
     pub icons_view: bool,
     /// Numéro de l'entrée d'extension dont le sous-menu est ouvert (7-Zip).
     pub submenu: Option<u32>,
+    /// Libellés des opérations qu'on peut annuler et rétablir (« Renommage »…).
+    pub undo: Option<String>,
+    pub redo: Option<String>,
 }
 
 /// Entrée du menu : une action de l'application, une entrée d'extension du Shell, ou (ni l'une ni
@@ -219,7 +228,11 @@ pub fn height(items: &[Item]) -> f32 {
         h += QUICK_HEIGHT + SEPARATOR_HEIGHT;
     }
     for i in items.iter().filter(|i| !i.quick) {
-        h += if i.is_separator() { SEPARATOR_HEIGHT } else { ITEM_HEIGHT };
+        h += if i.is_separator() {
+            SEPARATOR_HEIGHT
+        } else {
+            ITEM_HEIGHT
+        };
     }
     h
 }
@@ -246,7 +259,10 @@ pub fn place(cursor: (f32, f32), menu: (f32, f32), window: (f32, f32)) -> (f32, 
 pub fn place_at(corner: (f32, f32), menu: (f32, f32), window: (f32, f32)) -> (f32, f32) {
     const MARGIN: f32 = 6.0;
     let clamp = |v: f32, size: f32, limit: f32| v.clamp(MARGIN, (limit - size - MARGIN).max(MARGIN));
-    (clamp(corner.0, menu.0, window.0), clamp(corner.1, menu.1, window.1))
+    (
+        clamp(corner.0, menu.0, window.0),
+        clamp(corner.1, menu.1, window.1),
+    )
 }
 
 /// Construit le menu. Les entrées « rapides » viennent en premier ; les séparateurs ne sont jamais
@@ -267,6 +283,22 @@ pub fn build(c: &Context) -> Vec<Item> {
         out.push(Item::new(NewFile, "Nouveau fichier", "\u{E7C3}", ""));
         out.push(Item::separator());
         out.push(Item::new(Paste, "Coller", "\u{E77F}", "Ctrl+V").enabled(c.can_paste));
+        if let Some(what) = &c.undo {
+            out.push(Item::new(
+                Undo,
+                &format!("Annuler : {what}"),
+                "\u{E7A7}",
+                "Ctrl+Z",
+            ));
+        }
+        if let Some(what) = &c.redo {
+            out.push(Item::new(
+                Redo,
+                &format!("Rétablir : {what}"),
+                "\u{E7A6}",
+                "Ctrl+R",
+            ));
+        }
         out.push(Item::new(SelectAll, "Tout sélectionner", "\u{E8B3}", "Ctrl+A"));
         out.push(Item::new(Refresh, "Actualiser", "\u{E72C}", "F5"));
         out.push(Item::new(
@@ -281,10 +313,24 @@ pub fn build(c: &Context) -> Vec<Item> {
         ));
         out.push(Item::separator());
         // Windows Terminal fournit sa propre commande (avec ses profils) : on ne la double pas.
-        if !c.shell.iter().any(|s| s.verb.eq_ignore_ascii_case("OpenTerminalHere")) {
-            out.push(Item::new(Terminal, "Ouvrir dans le terminal", "\u{E756}", "Ctrl+Maj+`"));
+        if !c
+            .shell
+            .iter()
+            .any(|s| s.verb.eq_ignore_ascii_case("OpenTerminalHere"))
+        {
+            out.push(Item::new(
+                Terminal,
+                "Ouvrir dans le terminal",
+                "\u{E756}",
+                "Ctrl+Maj+`",
+            ));
         }
-        out.push(Item::new(CopyPath, "Copier le chemin d'accès", "\u{E71B}", "Ctrl+Maj+C"));
+        out.push(Item::new(
+            CopyPath,
+            "Copier le chemin d'accès",
+            "\u{E71B}",
+            "Ctrl+Maj+C",
+        ));
     } else {
         let one = c.count == 1;
         out.push(Item::quick(Cut, "Couper", "\u{E8C6}", true));
@@ -293,10 +339,20 @@ pub fn build(c: &Context) -> Vec<Item> {
         out.push(Item::quick(Delete, "Supprimer", "\u{E74D}", true));
         out.push(Item::new(Open, "Ouvrir", "\u{E8E5}", "Entrée"));
         if c.single_dir {
-            out.push(Item::new(OpenNewTab, "Ouvrir dans un nouvel onglet", "\u{E8A7}", ""));
+            out.push(Item::new(
+                OpenNewTab,
+                "Ouvrir dans un nouvel onglet",
+                "\u{E8A7}",
+                "",
+            ));
         }
         out.push(Item::separator());
-        out.push(Item::new(CopyPath, "Copier le chemin d'accès", "\u{E71B}", "Ctrl+Maj+C"));
+        out.push(Item::new(
+            CopyPath,
+            "Copier le chemin d'accès",
+            "\u{E71B}",
+            "Ctrl+Maj+C",
+        ));
     }
     match c.pinned {
         Some(false) => out.push(Item::new(Pin, "Ajouter aux favoris", "\u{E734}", "Ctrl+D")),
@@ -343,11 +399,7 @@ pub fn next_hot(selectable: &[bool], hot: i32, delta: i32) -> i32 {
 fn tidy(items: Vec<Item>) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::with_capacity(items.len());
     for i in items {
-        let after_separator_or_start = out
-            .iter()
-            .rev()
-            .find(|p| !p.quick)
-            .is_none_or(Item::is_separator);
+        let after_separator_or_start = out.iter().rev().find(|p| !p.quick).is_none_or(Item::is_separator);
         if i.is_separator() && after_separator_or_start {
             continue;
         }
@@ -403,7 +455,11 @@ mod tests {
         assert!(!a.contains(&Action::Unpin) && !a.contains(&Action::Paste));
         // Les quatre boutons d'icône sont en tête, renommage possible (un seul élément).
         assert!(m[..4].iter().all(|i| i.quick));
-        assert!(m.iter().find(|i| i.action == Some(Action::Rename)).is_some_and(|i| i.enabled));
+        assert!(
+            m.iter()
+                .find(|i| i.action == Some(Action::Rename))
+                .is_some_and(|i| i.enabled)
+        );
         // « Plus d'options » est toujours la dernière entrée.
         assert_eq!(m.last().and_then(|i| i.action), Some(Action::More));
     }
@@ -415,7 +471,11 @@ mod tests {
             pinned: None,
             ..Default::default()
         });
-        assert!(m.iter().find(|i| i.action == Some(Action::Rename)).is_some_and(|i| !i.enabled));
+        assert!(
+            m.iter()
+                .find(|i| i.action == Some(Action::Rename))
+                .is_some_and(|i| !i.enabled)
+        );
         let a = actions(&m);
         assert!(!a.contains(&Action::Pin) && !a.contains(&Action::Unpin));
         assert!(!a.contains(&Action::OpenNewTab));
@@ -429,15 +489,31 @@ mod tests {
             ..Default::default()
         };
         let m = build(&base);
-        assert!(m.iter().find(|i| i.action == Some(Action::Paste)).is_some_and(|i| !i.enabled));
+        assert!(
+            m.iter()
+                .find(|i| i.action == Some(Action::Paste))
+                .is_some_and(|i| !i.enabled)
+        );
         assert!(actions(&m).contains(&Action::Unpin));
         assert!(!m.iter().any(|i| i.quick), "pas de rangée d'icônes sur le fond");
+        assert!(!actions(&m).contains(&Action::Undo) && !actions(&m).contains(&Action::Redo));
+        let m = build(&Context {
+            undo: Some("Renommage".into()),
+            ..base.clone()
+        });
+        let undo = m.iter().find(|i| i.action == Some(Action::Undo));
+        assert!(undo.is_some_and(|i| i.label == "Annuler : Renommage" && i.hint == "Ctrl+Z"));
+        assert!(!actions(&m).contains(&Action::Redo));
         let m = build(&Context {
             can_paste: true,
             icons_view: true,
             ..base
         });
-        assert!(m.iter().find(|i| i.action == Some(Action::Paste)).is_some_and(|i| i.enabled));
+        assert!(
+            m.iter()
+                .find(|i| i.action == Some(Action::Paste))
+                .is_some_and(|i| i.enabled)
+        );
         let view = m.iter().find(|i| i.action == Some(Action::ToggleView));
         assert_eq!(view.map(|i| i.label.as_str()), Some("Affichage en détails"));
     }
@@ -454,7 +530,10 @@ mod tests {
 
     fn sevenzip() -> ShellItem {
         ShellItem {
-            children: vec![shell(5, "Extraire Ici", "x"), shell(6, "Ajouter à \"a.zip\"", "z")],
+            children: vec![
+                shell(5, "Extraire Ici", "x"),
+                shell(6, "Ajouter à \"a.zip\"", "z"),
+            ],
             ..shell(4, "7-Zip", "7zip")
         }
     }
@@ -470,8 +549,15 @@ mod tests {
         let m = build(&base);
         let z = m.iter().find(|i| i.label == "7-Zip").expect("entrée 7-Zip");
         assert!(z.submenu && z.keep && z.shell == Some(4));
-        assert!(m.iter().find(|i| i.label == "Ouvrir avec Code").is_some_and(|i| !i.submenu && !i.keep));
-        assert!(!m.iter().any(|i| i.label == "Extraire Ici"), "les commandes sont dans le tiroir");
+        assert!(
+            m.iter()
+                .find(|i| i.label == "Ouvrir avec Code")
+                .is_some_and(|i| !i.submenu && !i.keep)
+        );
+        assert!(
+            !m.iter().any(|i| i.label == "Extraire Ici"),
+            "les commandes sont dans le tiroir"
+        );
         // Tiroir ouvert : « Retour » (qui garde le menu ouvert), un filet, puis les commandes.
         let m = build(&Context {
             submenu: Some(4),
@@ -496,7 +582,10 @@ mod tests {
             count: 1,
             single_dir: true,
             pinned: Some(false),
-            shell: vec![shell(0, "Ouvrir avec Code", "OpenWithCode"), shell(3, "Open Git Bash here", "git_shell")],
+            shell: vec![
+                shell(0, "Ouvrir avec Code", "OpenWithCode"),
+                shell(3, "Open Git Bash here", "git_shell"),
+            ],
             ..Default::default()
         });
         let pos = |label: &str| m.iter().position(|i| i.label == label);
@@ -507,14 +596,20 @@ mod tests {
             pos("Afficher plus d'options"),
             pos("Ajouter aux favoris"),
         );
-        assert!(pin < code && code < git && git < props && props < more, "{pin:?} {code:?} {git:?} {props:?}");
+        assert!(
+            pin < code && code < git && git < props && props < more,
+            "{pin:?} {code:?} {git:?} {props:?}"
+        );
         // Identifiants : au-delà de ceux des actions, et propres à chaque entrée.
         let ids: Vec<i32> = m.iter().filter(|i| i.shell.is_some()).map(Item::id).collect();
         assert_eq!(ids, [SHELL_BASE, SHELL_BASE + 3]);
         assert!(m.iter().filter_map(|i| i.action).all(|a| a.id() < SHELL_BASE));
         assert!(m.iter().filter(|i| i.is_separator()).all(|i| i.id() == 0));
         // Un séparateur seulement avant le groupe d'extensions : jamais deux de suite.
-        assert!(m.windows(2).all(|w| !(w[0].is_separator() && w[1].is_separator())));
+        assert!(
+            m.windows(2)
+                .all(|w| !(w[0].is_separator() && w[1].is_separator()))
+        );
     }
 
     #[test]
@@ -553,7 +648,10 @@ mod tests {
             let flow: Vec<&Item> = m.iter().filter(|i| !i.quick).collect();
             assert!(!flow.first().is_some_and(|i| i.is_separator()));
             assert!(!flow.last().is_some_and(|i| i.is_separator()));
-            assert!(flow.windows(2).all(|w| !(w[0].is_separator() && w[1].is_separator())));
+            assert!(
+                flow.windows(2)
+                    .all(|w| !(w[0].is_separator() && w[1].is_separator()))
+            );
         }
     }
 
@@ -596,8 +694,14 @@ mod tests {
         let win = (1200.0, 800.0);
         assert_eq!(place_at((500.0, 250.0), (288.0, 250.0), win), (500.0, 250.0));
         // Plus haut que l'espace restant sous le coin : remonté.
-        assert_eq!(place_at((500.0, 700.0), (288.0, 250.0), win), (500.0, 800.0 - 250.0 - 6.0));
-        assert_eq!(place_at((1190.0, 10.0), (288.0, 250.0), win).0, 1200.0 - 288.0 - 6.0);
+        assert_eq!(
+            place_at((500.0, 700.0), (288.0, 250.0), win),
+            (500.0, 800.0 - 250.0 - 6.0)
+        );
+        assert_eq!(
+            place_at((1190.0, 10.0), (288.0, 250.0), win).0,
+            1200.0 - 288.0 - 6.0
+        );
     }
 
     #[test]

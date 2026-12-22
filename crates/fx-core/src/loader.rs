@@ -196,7 +196,7 @@ impl Loader {
         done: impl FnOnce(ViewResult) + Send + 'static,
     ) {
         let collator = self.collator.clone();
-        rayon::spawn(move || {
+        spawn_guarded(move || {
             let order = sorted_order_with_keys(&folder, spec, &keys, &*collator);
             let visible = filter.apply(&folder, &order);
             done(ViewResult {
@@ -229,65 +229,74 @@ impl Loader {
         let source = self.source.clone();
         let types = self.types.clone();
         let collator = self.collator.clone();
-        rayon::spawn(move || {
-            if events.iter().any(|e| matches!(e, FsEvent::Reload)) {
-                done(ApplyResult {
-                    generation,
-                    reload: true,
-                    keys: Arc::new(NameKeys::build(
-                        &Folder::new(folder.path().to_path_buf()),
-                        &*collator,
-                    )),
-                    folder,
-                    order: Vec::new(),
-                    visible: Vec::new(),
-                    map: Vec::new(),
-                    upserted: Vec::new(),
-                });
-                return;
-            }
-            // Le dernier événement d'un nom l'emporte.
-            let mut last: Vec<(Vec<u16>, Option<crate::source::OwnedRaw>)> = Vec::new();
-            let mut index: HashMap<Vec<u16>, usize> = HashMap::new();
-            for ev in events {
-                let (name, value) = match ev {
-                    FsEvent::Upsert(r) => (r.name.clone(), Some(r)),
-                    FsEvent::Remove(n) => (n, None),
-                    FsEvent::Reload => continue,
-                };
-                match index.get(&name) {
-                    Some(&i) => last[i].1 = value,
-                    None => {
-                        index.insert(name.clone(), last.len());
-                        last.push((name, value));
+        spawn_guarded(move || {
+            let compute = || {
+                if events.iter().any(|e| matches!(e, FsEvent::Reload)) {
+                    return None;
+                }
+                // Le dernier événement d'un nom l'emporte.
+                let mut last: Vec<(Vec<u16>, Option<crate::source::OwnedRaw>)> = Vec::new();
+                let mut index: HashMap<Vec<u16>, usize> = HashMap::new();
+                for ev in events {
+                    let (name, value) = match ev {
+                        FsEvent::Upsert(r) => (r.name.clone(), Some(r)),
+                        FsEvent::Remove(n) => (n, None),
+                        FsEvent::Reload => continue,
+                    };
+                    match index.get(&name) {
+                        Some(&i) => last[i].1 = value,
+                        None => {
+                            index.insert(name.clone(), last.len());
+                            last.push((name, value));
+                        }
                     }
                 }
-            }
-            let removed: std::collections::HashSet<Vec<u16>> = last.iter().map(|(n, _)| n.clone()).collect();
-            let added: Vec<(RawEntry<'_>, Arc<str>)> = last
-                .iter()
-                .filter_map(|(_, v)| v.as_ref())
-                .map(|r| {
-                    let is_dir = r.attributes & crate::folder::ATTR_DIRECTORY != 0;
-                    (r.as_raw(), type_label(&*source, &types, &r.name, is_dir))
+                let removed: std::collections::HashSet<Vec<u16>> =
+                    last.iter().map(|(n, _)| n.clone()).collect();
+                let added: Vec<(RawEntry<'_>, Arc<str>)> = last
+                    .iter()
+                    .filter_map(|(_, v)| v.as_ref())
+                    .map(|r| {
+                        let is_dir = r.attributes & crate::folder::ATTR_DIRECTORY != 0;
+                        (r.as_raw(), type_label(&*source, &types, &r.name, is_dir))
+                    })
+                    .collect();
+                let (new_folder, map) = folder.with_changes(&removed, &added);
+                let first_added = new_folder.len() - added.len();
+                let upserted = (first_added as u32..new_folder.len() as u32).collect();
+                let keys = NameKeys::build(&new_folder, &*collator);
+                let order = sorted_order_with_keys(&new_folder, spec, &keys, &*collator);
+                let visible = filter.apply(&new_folder, &order);
+                Some(ApplyResult {
+                    generation,
+                    reload: false,
+                    folder: Arc::new(new_folder),
+                    keys: Arc::new(keys),
+                    order,
+                    visible,
+                    map,
+                    upserted,
                 })
-                .collect();
-            let (new_folder, map) = folder.with_changes(&removed, &added);
-            let first_added = new_folder.len() - added.len();
-            let upserted = (first_added as u32..new_folder.len() as u32).collect();
-            let keys = NameKeys::build(&new_folder, &*collator);
-            let order = sorted_order_with_keys(&new_folder, spec, &keys, &*collator);
-            let visible = filter.apply(&new_folder, &order);
-            done(ApplyResult {
-                generation,
-                reload: false,
-                folder: Arc::new(new_folder),
-                keys: Arc::new(keys),
-                order,
-                visible,
-                map,
-                upserted,
+            };
+            // La vue attend toujours une réponse avant d'appliquer le lot suivant : après une
+            // panique, on lui demande de relire le dossier.
+            let result = std::panic::catch_unwind(AssertUnwindSafe(compute)).unwrap_or_else(|_| {
+                tracing::error!("panic en appliquant des changements : dossier relu");
+                None
             });
+            done(result.unwrap_or_else(|| ApplyResult {
+                generation,
+                reload: true,
+                keys: Arc::new(NameKeys::build(
+                    &Folder::new(folder.path().to_path_buf()),
+                    &*collator,
+                )),
+                folder,
+                order: Vec::new(),
+                visible: Vec::new(),
+                map: Vec::new(),
+                upserted: Vec::new(),
+            }));
         });
     }
 
@@ -303,7 +312,7 @@ impl Loader {
         seq: u64,
         done: impl FnOnce(ViewResult) + Send + 'static,
     ) {
-        rayon::spawn(move || {
+        spawn_guarded(move || {
             let visible = filter.apply(&folder, &order);
             done(ViewResult {
                 generation,
@@ -314,6 +323,16 @@ impl Loader {
             });
         });
     }
+}
+
+/// Exécute `f` sur le pool de calcul. Une panique y arrêterait tout le programme (`rayon`
+/// appelle `abort`) : elle est notée et la vue garde son état précédent.
+fn spawn_guarded(f: impl FnOnce() + Send + 'static) {
+    rayon::spawn(move || {
+        if std::panic::catch_unwind(AssertUnwindSafe(f)).is_err() {
+            tracing::error!("panic dans un calcul de vue");
+        }
+    });
 }
 
 struct Job {
@@ -611,6 +630,16 @@ mod tests {
         assert!(!matches!(late, Ok(LoadEvent::Complete { generation: 1, .. })));
     }
 
+    #[test]
+    fn a_panic_in_a_view_computation_is_contained() {
+        spawn_guarded(|| panic!("volontaire"));
+        let (tx, rx) = mpsc::channel();
+        spawn_guarded(move || {
+            let _ = tx.send(1);
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(1));
+    }
+
     struct PanickingSource;
     impl DirSource for PanickingSource {
         fn list(
@@ -701,6 +730,52 @@ mod tests {
         let (sink, rx) = channel_sink();
         l2.load(PathBuf::from("ok"), 1, SortSpec::default(), sink, None);
         assert!(wait_complete(&rx).is_some());
+    }
+
+    /// Source dont les libellés de type paniquent (extension de Windows défaillante).
+    struct PanickingTypes;
+    impl DirSource for PanickingTypes {
+        fn list(
+            &self,
+            _: &std::path::Path,
+            _: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(&RawEntry<'_>),
+        ) -> Result<(), SourceError> {
+            Ok(())
+        }
+        fn type_name(&self, _: &[u16], _: bool) -> Option<String> {
+            panic!("panne simulée dans un libellé");
+        }
+    }
+
+    #[test]
+    fn a_panic_while_applying_events_asks_for_a_reload() {
+        use crate::source::{FsEvent, OwnedRaw};
+        let l = Loader::new(Arc::new(PanickingTypes), Arc::new(PortableCollator));
+        let event = FsEvent::Upsert(OwnedRaw {
+            name: "a.txt".encode_utf16().collect(),
+            attributes: 0,
+            reparse_tag: 0,
+            size: 0,
+            created: 0,
+            modified: 0,
+        });
+        // Deux fois : la première panique ne doit rien laisser de bloqué.
+        for generation in [3, 4] {
+            let (tx, rx) = mpsc::channel();
+            let folder = Arc::new(Folder::new(PathBuf::from("D")));
+            l.apply_events(
+                folder,
+                vec![event.clone()],
+                SortSpec::default(),
+                Filter::default(),
+                generation,
+                move |r| {
+                    let _ = tx.send((r.generation, r.reload));
+                },
+            );
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok((generation, true)));
+        }
     }
 
     #[test]

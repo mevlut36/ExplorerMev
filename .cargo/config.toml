@@ -1,0 +1,6 @@
+# Durcissement de l'exécutable.
+# - crt-static : bibliothèque C incluse, aucune DLL vcruntime à trouver au lancement ;
+# - control-flow-guard : les appels indirects détournés arrêtent le programme.
+# Une variable d'environnement RUSTFLAGS remplacerait ces options.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard"]

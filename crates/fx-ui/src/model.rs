@@ -291,6 +291,12 @@ impl FolderModel {
         }
     }
 
+    /// Changement de dossier : les demandes d'icônes déjà en file ne servent plus. Une ligne
+    /// encore affichée ailleurs refera la sienne.
+    pub fn forget_requests(&self) {
+        self.loader.next_generation();
+    }
+
     /// Taille des icônes demandées, en pixels physiques.
     fn px(&self) -> u32 {
         if self.grid.get() {
@@ -684,11 +690,25 @@ mod tests {
         let back: Vec<Option<usize>> = (0..9).map(|d| to_visible(&HEADS, 6, d)).collect();
         assert_eq!(
             back,
-            [None, Some(0), Some(1), Some(2), Some(3), None, Some(4), Some(5), None],
+            [
+                None,
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                None,
+                Some(4),
+                Some(5),
+                None
+            ],
             "les en-têtes (0 et 5) et la ligne hors liste (8) ne désignent aucun élément"
         );
         for r in 0..6 {
-            assert_eq!(to_visible(&HEADS, 6, to_display(&HEADS, r)), Some(r), "aller-retour");
+            assert_eq!(
+                to_visible(&HEADS, 6, to_display(&HEADS, r)),
+                Some(r),
+                "aller-retour"
+            );
         }
         assert_eq!(to_visible(&[], 3, 2), Some(2));
         assert_eq!(to_visible(&[], 3, 3), None);
